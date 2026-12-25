@@ -1,0 +1,8 @@
+node_modules/
+bridge/bin/
+bridge/obj/
+exchange/*
+!exchange/.gitkeep
+dist/
+__pycache__/
+*.pyc

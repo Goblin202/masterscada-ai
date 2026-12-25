@@ -1,0 +1,23 @@
+{
+  "name": "masterscada-4d-mcp",
+  "version": "3.6.1",
+  "description": "MCP server for editing MasterSCADA 4D projects open in the editor",
+  "license": "MIT",
+  "repository": "github:Goblin202/masterscada-ai",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "build:bridge": "dotnet build bridge/MasterScadaMcp.csproj -c Release --nologo"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "csv-parse": "6.2.1",
+    "csv-stringify": "6.9.0",
+    "iconv-lite": "0.7.3",
+    "node-opcua": "2.187.26",
+    "zod": "4.6.7"
+  }
+}

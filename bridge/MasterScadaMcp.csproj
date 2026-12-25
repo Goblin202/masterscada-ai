@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>MasterScadaMcp</AssemblyName>
+    <Version>3.6.1</Version>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=MasterScadaMcp</PathMap>
+    <MasterScadaBin Condition="'$(MasterScadaBin)' == ''">C:\Program Files\MPSSoft\MasterSCADA 4D 1.3\bin</MasterScadaBin>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.Text.Json"><HintPath>$(MasterScadaBin)\System.Text.Json.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.Text.Encodings.Web"><HintPath>$(MasterScadaBin)\System.Text.Encodings.Web.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.CodeDom"><HintPath>$(MasterScadaBin)\System.CodeDom.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.Diagnostics.EventLog"><HintPath>$(MasterScadaBin)\System.Diagnostics.EventLog.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="InSAT.Framework.Core"><HintPath>$(MasterScadaBin)\InSAT.Framework.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="InSAT.Library"><HintPath>$(MasterScadaBin)\InSAT.Library.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MasterSCADA.Scheme"><HintPath>$(MasterScadaBin)\MasterSCADA.Scheme.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MasterSCADA.View"><HintPath>$(MasterScadaBin)\MasterSCADA.View.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Microsoft.CodeAnalysis"><HintPath>$(MasterScadaBin)\Microsoft.CodeAnalysis.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Microsoft.CodeAnalysis.CSharp"><HintPath>$(MasterScadaBin)\Microsoft.CodeAnalysis.CSharp.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>
