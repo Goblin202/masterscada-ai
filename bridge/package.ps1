@@ -9,7 +9,8 @@ $staging = Join-Path ([IO.Path]::GetTempPath()) ('ms4mcp-pkg-' + [guid]::NewGuid
 $pkg = Join-Path $staging 'MasterSCADA-MCP'
 New-Item -ItemType Directory -Force $pkg, "$pkg\bridge\bin\Release\net6.0-windows", "$pkg\exchange", "$pkg\test" | Out-Null
 Copy-Item -Recurse (Join-Path $root 'src') $pkg
-foreach ($f in 'package.json', 'package-lock.json', 'README.md', 'LICENSE', '.mcp.json', '.gitignore') { Copy-Item (Join-Path $root $f) $pkg }
+Copy-Item -Recurse (Join-Path $root 'docs') $pkg
+foreach ($f in 'package.json', 'package-lock.json', 'README.md', 'CHANGELOG.md', 'LICENSE', '.mcp.json', '.gitignore') { Copy-Item (Join-Path $root $f) $pkg }
 Get-ChildItem (Join-Path $root 'test') -File -Filter '*.mjs' | Copy-Item -Destination "$pkg\test"
 Get-ChildItem $PSScriptRoot -File | Where-Object { $_.Extension -in '.cs', '.csproj', '.ps1' } | Copy-Item -Destination "$pkg\bridge"
 Copy-Item $dll "$pkg\bridge\bin\Release\net6.0-windows"

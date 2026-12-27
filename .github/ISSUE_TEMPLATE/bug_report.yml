@@ -1,0 +1,39 @@
+name: Ошибка
+description: Что-то не работает или работает не так
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Обращение видно всем. Не прикладывайте рабочий проект, адреса оборудования, пароли и данные заказчика.
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло
+      description: Что делали, чего ждали и что получили. Текст ошибки — целиком.
+    validations:
+      required: true
+  - type: textarea
+    id: call
+    attributes:
+      label: Вызов инструмента
+      description: Имя инструмента и аргументы, на которых ошибка повторяется.
+      render: json
+  - type: input
+    id: scada
+    attributes:
+      label: Версия MasterSCADA 4D
+      placeholder: 1.3.8.25788
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Ответ editor_status
+      description: Уберите имя и путь проекта, если они не для публикации.
+      render: json
+  - type: input
+    id: client
+    attributes:
+      label: MCP-клиент и версия Node.js
+      placeholder: Claude Code, Node.js 22.14

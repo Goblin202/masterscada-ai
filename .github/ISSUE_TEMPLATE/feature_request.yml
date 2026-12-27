@@ -1,0 +1,15 @@
+name: Предложение
+description: Чего не хватает
+labels: [enhancement]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: Задача
+      description: Что нужно сделать в проекте MasterSCADA и как это делается в редакторе вручную.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как это могло бы работать
