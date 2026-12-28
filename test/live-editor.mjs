@@ -118,7 +118,7 @@ try {
   const pic = (await call('editor_get', { id: img.element.id, filter: 'Изображение' }))[0];
   assert.ok(JSON.stringify(pic.props).includes('LIVE_CHECK_SVG'), 'Картинка не ссылается на ресурс');
   // Converter: on a «Текст» link of the project (3.3+ checks the target type), and as part of a repeated bind of the same parameter (dry runs).
-  const conn = (await call('editor_find', { kind: 'connection', root: 'Объекты', query: 'Текст', exact: true, limit: 1 })).rows[0];
+  const conn = (await call('editor_find', { kind: 'connection', query: 'Текст', exact: true, limit: 1 })).rows[0];
   if (conn) {
     const conv = { type: 'point', map: { True: 'АВАРИЯ', False: 'НОРМА' }, default: '—' };
     const cv = await call('editor_edit', { dryRun: true, verbose: true, ops: [{ op: 'converter', id: conn.id, converter: conv }] });

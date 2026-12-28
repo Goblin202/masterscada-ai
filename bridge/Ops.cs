@@ -120,7 +120,7 @@ public sealed partial class Ops
         try { t = TypesManager.Instance.GetItemType(name); } catch { }
         if (t == null && !name.StartsWith("MasterSCADA.", StringComparison.Ordinal))
             try { t = TypesManager.Instance.GetItemType("MasterSCADA." + name); } catch { }
-        return t ?? throw new McpError($"Неизвестный тип элемента '{name}'. Список: editor_types.");
+        return t ?? throw new McpError($"Неизвестный тип элемента '{name}'.{TypeHint(name, TypesManager.Instance.ItemTypes.Cast<TypeBase>())} Список: editor_types.");
     }
 
     public object Execute(string method, JsonElement a, object? prepared)
@@ -377,6 +377,7 @@ public sealed partial class Ops
         {
             total = found.Length, offset, root = root == null ? null : PathOf(root),
             hint = found.Length == 0 ? NothingFound(query, root) : null,
+            unknownProps = propNames.Count > 0 ? UnknownProps(found.Skip(offset).Take(limit).ToList(), propNames) : null,
             rows = found.Skip(offset).Take(limit).Select(i => new
             {
                 id = i.Id, type = Short(i.ItemType.TypeName), path = RelTo(i, root),
@@ -1227,7 +1228,7 @@ public sealed partial class Ops
             return cd.GetOrCreateLocalItem() ?? throw new McpError($"Не удалось создать параметр '{name}' у '{element.FullName}'.");
         var node = element.Childs.FirstOrDefault(c => c.ItemType.TypeName.EndsWith("Parameters"));
         var existing = node?.Childs.FirstOrDefault(c => string.Equals(c.DisplayName, name, StringComparison.OrdinalIgnoreCase) || c.RefName == name);
-        return existing ?? throw new McpError($"У '{element.FullName}' нет параметра '{name}'. Параметры видны в editor_get (категория «Значения» и др.).");
+        return existing ?? throw new McpError($"У '{element.FullName}' нет параметра '{name}'.{PropertyHint(element, name)}{(node?.Childs.Any() == true ? $" Свои параметры: {string.Join(", ", node.OrderedChilds.Take(15).Select(c => c.DisplayName))}." : "")} Все — в editor_get.");
     }
 
     static long[] ConnectionIds(ItemInstance i) =>

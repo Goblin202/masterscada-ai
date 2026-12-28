@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using InSAT.Framework.Core.Common;
 using InSAT.Framework.Core.DataModel.Instances;
+using InSAT.Framework.Core.DataModel.Types;
 
 namespace MasterScadaMcp;
 
@@ -91,6 +92,28 @@ public sealed partial class Ops
     {
         var (list, _) = Grid(i);
         return DidYouMean(key, list.SelectMany(d => new[] { d.DisplayName, Clean(d.Name), Clean(d.Name)[(Clean(d.Name).LastIndexOf('.') + 1)..] }));
+    }
+
+    // A column asked for by a name none of the rows has: null in every row looks like "not set".
+    static string[]? UnknownProps(List<ItemInstance> rows, List<string> names)
+    {
+        if (rows.Count == 0) return null;
+        bool Has(ItemInstance i, string n) => WindowGeometryNames.Contains(n) || FindDescriptorSafe(Grid(i).list, n)
+            || i.GetProperties().Any(p => p.PropertyType.TypeName == n || p.PropertyType.TypeName.EndsWith("." + n, StringComparison.Ordinal));
+        var unknown = names.Where(n => !rows.Take(200).Any(i => Has(i, n))).Select(n => $"'{n}': такого свойства нет.{PropertyHint(rows[0], n)}").ToArray();
+        return unknown.Length > 0 ? unknown : null;
+    }
+
+    static bool FindDescriptorSafe(System.ComponentModel.PropertyDescriptor[] list, string name)
+    {
+        try { return FindDescriptor(list, name) != null; } catch (McpError) { return true; }   // an ambiguous name exists
+    }
+
+    static string TypeHint(string name, IEnumerable<TypeBase> types)
+    {
+        var last = name[(name.LastIndexOf('.') + 1)..];
+        return DidYouMean(name, types.Select(t => Short(t.TypeName))) is { Length: > 0 } hint ? hint
+            : DidYouMean(last, types.Select(t => t.TypeName[(t.TypeName.LastIndexOf('.') + 1)..]).Concat(types.Select(t => t.DisplayName)));
     }
 
     static string ValueError(Type type, JsonElement value, Exception e)

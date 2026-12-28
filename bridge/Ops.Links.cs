@@ -36,7 +36,7 @@ public sealed partial class Ops
         try { t = TypesManager.Instance.GetLinkType(name); } catch { }
         if (t == null && !name.StartsWith("MasterSCADA.", StringComparison.Ordinal))
             try { t = TypesManager.Instance.GetLinkType("MasterSCADA." + name); } catch { }
-        return t ?? throw new McpError($"Неизвестный тип связи '{name}'. Список: editor_types kind=link.");
+        return t ?? throw new McpError($"Неизвестный тип связи '{name}'.{TypeHint(name, TypesManager.Instance.LinkTypes.Cast<TypeBase>())} Список: editor_types kind=link.");
     }
 
     static HashSet<string> LinkTypes(JsonElement a) => Strs(a, "types").Select(n => ResolveLinkType(n).TypeName).ToHashSet();
