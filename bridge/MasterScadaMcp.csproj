@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>MasterScadaMcp</AssemblyName>
-    <Version>3.7.0</Version>
+    <Version>3.8.0</Version>
     <Deterministic>true</Deterministic>
     <PathMap>$(MSBuildProjectDirectory)=MasterScadaMcp</PathMap>
     <MasterScadaBin Condition="'$(MasterScadaBin)' == ''">C:\Program Files\MPSSoft\MasterSCADA 4D 1.3\bin</MasterScadaBin>

@@ -29,7 +29,7 @@ const instructions = `MasterSCADA 4D: правка открытого в ред�
 Изменения не пишутся на диск до editor_save; editor_undo отменяет пакет целиком.
 Экономия контекста (каждый ответ остаётся в контексте до конца сессии): запрашивайте минимум — root/query/filter, небольшой limit, props=false, links=false; не читайте окно целиком ради одного элемента (editor_get по id); объединяйте правки в один editor_edit; в editor_script возвращайте только нужные поля/счётчики, не дампы. Ответы длиннее лимита обрезаются. Типы в ответах — без префикса «MasterSCADA.». Не делайте скриншоты редактора — состояние окна даёт editor_window.`;
 
-const SERVER_VERSION = '3.7.0';
+const SERVER_VERSION = '3.8.0';
 const server = new McpServer({ name: 'masterscada-4d', version: SERVER_VERSION }, { instructions });
 
 function tool(name, description, inputSchema, fn, { readOnly = true, destructive = false } = {}) {
@@ -220,6 +220,8 @@ const op = z.discriminatedUnion('op', [
     .describe('Фильтры журнала, как в «Редактировать журнал»'),
   z.strictObject({ op: z.literal('order'), id: ref.describe('Экземпляр (объект, узел)'), source: ref.describe('Его тип/элемент в библиотеке') })
     .describe('Порядок детей экземпляра (на всю глубину) как в библиотечном элементе — лечит «Порядок элементов … не совпадает» в editor_check; instance делает это сам'),
+  z.strictObject({ op: z.literal('repair'), id: ref.optional().describe('По умолчанию весь проект') })
+    .describe('Вернуть папкам «Программы» внутреннее имя, без которого компилятор их не видит и ST не исполняется (находит editor_check)'),
   z.strictObject({ op: z.literal('layer'), id: ref.optional(), ids: z.array(ref).min(1).max(1000).optional(),
     to: z.enum(['front', 'back']).optional(), above: ref.optional().describe('Сразу над этим элементом'), below: ref.optional().describe('Сразу под этим элементом') })
     .describe('Порядок слоёв на схеме окна: кто поверх кого (последний в дереве рисуется сверху); одно из to/above/below'),
@@ -231,7 +233,7 @@ prepareEdit = a => prepareEditOps(a, op);
 tool('editor_edit', 'Изменить проект одной транзакцией: одна запись Undo, при любой ошибке не применяется ничего. На диск — только editor_save.\n'
   + 'Ссылка на элемент (id, parent, source, to…): ' + REF_FORMS + '; "$n" — элемент, созданный операцией n этого пакета, "$n.Путь.Внутри" — его дочерний.\n'
   + 'props: имя — техническое (Designer.Layout.X), короткое (X) или подпись («Текст»); параметр окна с занятым именем (Icon, Value) — "param:Icon".\n'
-  + 'Операции: set (ids — многим), rename, place (окно библиотеки → на схему), copy (times+step — ряд; links=false / remap — внешние связи копии), instance (экземпляр типа библиотеки), create (по типу), copyprops, relink (перенести связи с ветки from на ветку to), move, layer (кто поверх кого), delete (привязку — по её id), bind (параметр элемента ↔ тег), converter, link/unlink, st (код ST), image, clear, action (клик → окно, импульс, значение), style (по маске), tab, pens, filters, order.\n'
+  + 'Операции: set (ids — многим), rename, place (окно библиотеки → на схему), copy (times+step — ряд; links=false / remap — внешние связи копии), instance (экземпляр типа библиотеки), create (по типу), copyprops, relink (перенести связи с ветки from на ветку to), move, layer (кто поверх кого), delete (привязку — по её id), bind (параметр элемента ↔ тег), converter, link/unlink, st (код ST), image, clear, action (клик → окно, импульс, значение), style (по маске), tab, pens, filters, order, repair.\n'
   + 'rename и delete предупреждают (warnings), если имя осталось в коде ST или оборваны связи. Код из st сразу компилируется (и в dryRun): ошибки со строкой — в warnings. Пакеты, сгенерированные скриптом, — через opsFile; больше chunk операций — несколькими транзакциями, «$n» сквозные.\n'
   + 'Ответ: счётчики, created {ключ: id} (до 50; все — createdFile), details, warnings; verbose — полный; dryRun — проверить без применения. Перед первой записью за сессию делается ZIP-копия (backup=false — без неё).',
   { ...project, description: z.string().max(512).optional(), ops: z.array(op).min(1).max(MAX_OPS).optional(),
@@ -324,8 +326,18 @@ tool('editor_backup', 'ZIP-копия проекта (в %LOCALAPPDATA%\\MasterS
     }
     return (await import('./backup.mjs')).folderBackup(p, file);
   }, { readOnly: false });
-tool('editor_check', 'Проверить проект: CheckProject редактора; весь код ST компилятором редактора (программа, строка, сообщение); связи ReadValue/WriteValue, выходящие из типа библиотеки, и настройки шкалы, читающие параметр программы в объекте вне типа (обе компилятор отклоняет «Не удалось установить связь»). root — только код ST внутри элемента (быстро). Типы данных в связях видны только в «Компилировать и проверить».',
-  { ...project, root: ref.optional(), st: bool().optional().describe('false — без компиляции ST'), limit: z.number().int().min(1).max(5000).optional() }, call('check', { timeoutMs: 600000 }));
+const perKind = z.number().int().min(1).max(5000).optional().describe('Примеров каждого вида ошибки (по умолчанию 5)');
+tool('editor_check', 'Быстрая проверка (секунды): CheckProject редактора, весь код ST компилятором редактора (программа, строка, сообщение), связи ReadValue/WriteValue, выходящие из типа библиотеки. root — только код ST внутри элемента. Однотипные ошибки сгруппированы.',
+  { ...project, root: ref.optional(), st: bool().optional().describe('false — без компиляции ST'), limit: perKind }, call('check', { timeoutMs: 600000 }));
+tool('editor_compile', '«Компилировать и проверить» редактора без окна: полная компиляция открытого проекта, включая несохранённые правки (десятки секунд). В работающую среду исполнения ничего не загружает. ok=true — ошибок нет.',
+  { ...project, limit: perKind }, async ({ project: p, limit }) => {
+    let state = await editorCall('compile', { start: true, limit }, { project: p, timeoutMs: 120000 });
+    for (const until = Date.now() + 1200000; state.running && Date.now() < until;) {
+      await new Promise(done => setTimeout(done, 500));
+      state = await editorCall('compile', { limit }, { project: p, timeoutMs: 120000 });
+    }
+    return state;
+  });
 tool('editor_open', 'Показать элемент в дереве редактора (чтобы пользователь увидел, о чём речь).', { ...project, id: ref }, call('open'));
 tool('editor_types', 'Типы элементов, свойств или связей установленной версии MasterSCADA.',
   { ...project, kind: z.enum(['item', 'property', 'link']).optional(), query: z.string().max(256).optional(), ...page }, call('types'));

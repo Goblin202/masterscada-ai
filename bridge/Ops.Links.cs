@@ -374,6 +374,7 @@ public sealed partial class Ops
         for (int k = 1; k <= times; k++)
         {
             var copy = parent.ManagementService.InsertCopy(source, true);
+            // (a container keeps its RefName: see Ops.SystemNames.cs)
             if (name != null) copy.DisplayName = name.Contains("{n}") ? name.Replace("{n}", k.ToString(CultureInfo.InvariantCulture)) : times == 1 ? name : $"{name} {k}";
             var values = new Dictionary<string, object?>();
             if (props.ValueKind == JsonValueKind.Object)

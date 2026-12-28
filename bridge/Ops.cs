@@ -146,6 +146,7 @@ public sealed partial class Ops
         "undo" => Undo(a, redo: false),
         "redo" => Undo(a, redo: true),
         "check" => Check(a),
+        "compile" => CompileProject(a),
         "backup" => new { file = Backup(force: true) },
         "export" => Export(a),
         "preview" => Preview(a),
@@ -306,6 +307,7 @@ public sealed partial class Ops
     {
         if (P.StoreProjectService.OpenedAsReadOnly || P.StoreProjectService.IsProjectReadOnly)
             throw new McpError("Проект открыт только для чтения.");
+        if (Building) throw new McpError("Идёт компиляция проекта: повторите после неё.");
     }
 
     string Backup(bool force = false)
@@ -361,7 +363,11 @@ public sealed partial class Ops
             }
             return root == null || Under(i, root);
         }
-        var found = source.Where(Match).OrderBy(PathOf, StringComparer.Ordinal).ToArray();
+        // The project's own items before libraries, and the exact name before names that merely contain it.
+        int NameRank(ItemInstance i) => query.Length == 0 || byPath || exact ? 0
+            : string.Equals(i.DisplayName, query, StringComparison.OrdinalIgnoreCase) ? 0 : (i.DisplayName ?? "").StartsWith(query, StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+        var found = source.Where(Match).Select(i => (i, path: PathOf(i))).OrderBy(x => RootRank(x.path)).ThenBy(x => NameRank(x.i))
+            .ThenBy(x => x.path, StringComparer.Ordinal).Select(x => x.i).ToArray();
         int offset = Int(a, "offset", 0, 0, int.MaxValue), limit = Int(a, "limit", 50, 1, 1000);
         var propNames = Strs(a, "props");
         bool links = Bool(a, "links");
@@ -379,6 +385,8 @@ public sealed partial class Ops
             }).ToArray(),
         };
     }
+
+    static int RootRank(string path) => path.StartsWith("Объекты", StringComparison.Ordinal) ? 0 : path.StartsWith("Библиотеки", StringComparison.Ordinal) ? 2 : 1;
 
     // ---------- tree ----------
     object Tree(JsonElement a)
@@ -839,7 +847,7 @@ public sealed partial class Ops
 
     // editor_edit operations of this bridge (editor_status shows them: the server schema may be older or newer than the DLL).
     public static readonly string[] EditOps = { "set", "rename", "create", "place", "copy", "instance", "copyprops", "relink", "move", "delete",
-        "link", "unlink", "bind", "st", "clear", "action", "style", "converter", "image", "tab", "pens", "filters", "order", "layer" };
+        "link", "unlink", "bind", "st", "clear", "action", "style", "converter", "image", "tab", "pens", "filters", "order", "layer", "repair" };
 
     bool Resolvable(JsonElement r, List<long> refs)
     {
@@ -906,7 +914,7 @@ public sealed partial class Ops
                 if (e.TryGetProperty("existed", out _)) rebound++;
                 if (e.TryGetProperty("warning", out var w) && w.ValueKind == JsonValueKind.String) warnings.Add($"#{k}: {w.GetString()}");
             }
-            if (op is "st" or "relink" or "copyprops" or "clear" or "style" or "converter" or "image" or "pens" or "filters"
+            if (op is "st" or "relink" or "copyprops" or "clear" or "style" or "converter" or "image" or "pens" or "filters" or "repair"
                 || (op == "copy" && e.ValueKind == JsonValueKind.Object && e.TryGetProperty("links", out _)))
             {
                 detailsTotal++;
@@ -970,6 +978,7 @@ public sealed partial class Ops
                 var newName = Unique(i.Parent, Str(a, "name") ?? throw new McpError("Не задано name."), i);
                 WatchName(i, newName, Bool(a, "updateSt"));
                 i.DisplayName = newName;
+                KeepRefName(i);
                 paths.Clear();
                 return (Row(i), i.Id);
             }
@@ -1003,6 +1012,7 @@ public sealed partial class Ops
                     foreach (var l in child.LinksExceptOwn.ToList())
                         if (l.GetOtherItem(child) is { } o && !InLib(o) && !Under(o, child)) { var r = Oriented(l, child); P.DeleteLink(l.LinkType, r.Source, r.Target, false); }
                     child.DisplayName = Unique(parent, name ?? template.DisplayName, child);
+                    KeepRefName(child);
                     via = $"copy {template.Id}";
                     string? warning = batchDry && types > 0
                         ? $"dryRun скопировал и откатил '{template.FullName}' ({inside.Count} элементов, из них окон/программ {types}): в кэше компилятора могут остаться ссылки на них («Обращение к удалённому элементу» при «Компилировать»). Перезапустите редактор перед компиляцией; такой узел лучше создавать без dryRun — после этого он сам станет пустым шаблоном."
@@ -1010,6 +1020,7 @@ public sealed partial class Ops
                     if (Str(a, "scale") is { } sc0) LinkScale(child, sc0);
                     return (new { row = Finish(child, a), via, copied = inside.Count, removed = deleted, warning }, child.Id);
                 }
+                KeepRefName(child);
                 if (Str(a, "scale") is { } scaleName) LinkScale(child, scaleName);
                 return (Finish(child, a), child.Id);
             }
@@ -1052,6 +1063,7 @@ public sealed partial class Ops
                 }
                 var copy = parent.ManagementService.InsertCopy(source, true);
                 if (Str(a, "name") is { } name) copy.DisplayName = Unique(copy.Parent, name, copy);
+                KeepRefName(copy);
                 var row = Finish(copy, a);
                 var linked = CopyLinks(copy, a, refs);
                 return (linked == null ? row : new { row, links = linked }, copy.Id);
@@ -1090,6 +1102,8 @@ public sealed partial class Ops
                 var fin = Finish(created, a);
                 return (reordered > 0 ? new { row = fin, reordered } : fin, created.Id);
             }
+            case "repair":
+                return (Repair(a, refs, out var repairedId), repairedId);
             case "order":
             {
                 var target = Item(a, "id", refs);
@@ -1266,6 +1280,8 @@ public sealed partial class Ops
             {
                 if (p.Value is not string text || p.PropertyType.ReadOnly) continue;
                 if (filter.Count > 0 && !filter.Contains(p.PropertyType.TypeName)) continue;
+                // A plain search skips the editor's own copies of the name and the code.
+                if (search && filter.Count == 0 && p.PropertyType.TypeName is "RefName" or "MasterSCADA.Program.AlgoritmST" or "MasterSCADA.Program.HeaderST") continue;
                 // ST code is stored with \r\n; a multi-line find/replace typed with \n must still match it.
                 bool crlf = text.Contains("\r\n");
                 string f = crlf ? Api.Crlf(find) : find, rep = crlf ? Api.Crlf(replacement) : replacement;
@@ -1275,6 +1291,7 @@ public sealed partial class Ops
                 if (changes.Count > 20000) throw new McpError("Более 20000 совпадений. Уточните root/properties.");
             }
         }
+        if (search) changes = changes.OrderBy(c => RootRank(c.path)).ThenBy(c => c.property == "Designer.Font.Text" ? 0 : 1).ToList();
         var hash = System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(changes, EditorAddin.Json)))).ToLowerInvariant();
         if (!apply)
         {
@@ -1380,27 +1397,27 @@ public sealed partial class Ops
 
     object Check(JsonElement a)
     {
-        int limit = Int(a, "limit", 100, 1, 5000);
+        int limit = Int(a, "limit", 5, 1, 5000);
         var root = Has(a, "root", out _) ? Item(a, "root") : null;
         bool st = !Has(a, "st", out var stArg) || stArg.ValueKind != JsonValueKind.False;
         // The compiler works on the tree as is; the transaction only guarantees that nothing of it stays.
         (int programs, int skipped, List<string> errors) code = default;
         if (st || root != null) using (P.ActionManager.CreateTransaction("MCP: проверка ST")) code = CheckSt(root);
         if (root != null)
-            return new { root = PathOf(root), count = code.errors.Count, errors = code.errors.Take(limit).ToArray(), stPrograms = code.programs, stSkipped = code.skipped > 0 ? code.skipped : (int?)null };
+            return new { root = PathOf(root), count = code.errors.Count, errors = Grouped(code.errors, limit), stPrograms = code.programs, stSkipped = code.skipped > 0 ? code.skipped : (int?)null };
         var errors = P.ManagementService.CheckProject().Select(e => e.ToString()).ToList();
         // CheckProject does not see what the compiler (Translator.Project.TaskCompiler.AddErrorLink) rejects in
         // «Ошибки проекта»: a value link leaving a library object type, e.g. an alarm of СЧЁТЧИК_ЭЛ reading an attribute
         // of ДИСКРЕТНАЯ_АВАРИЯ ("Не удалось установить связь с '…'"). A type may link only inside itself.
         var links = CrossTypeLinks(200);
         errors.AddRange(links);
-        var scale = ScaleProgramLinks(200);
-        errors.AddRange(scale);
+        var lost = LostRefNames();
+        errors.AddRange(lost);
         if (code.errors != null) errors.AddRange(code.errors);
-        return new { count = errors.Count, errors = errors.Take(limit).ToArray(), crossTypeLinks = links.Count > 0 ? links.Count : (int?)null,
-            scaleProgramLinks = scale.Count > 0 ? scale.Count : (int?)null,
+        return new { count = errors.Count, errors = Grouped(errors, limit), crossTypeLinks = links.Count > 0 ? links.Count : (int?)null,
+            hiddenPrograms = lost.Count > 0 ? lost.Count : (int?)null,
             stPrograms = st ? code.programs : (int?)null, stErrors = code.errors?.Count > 0 ? code.errors.Count : (int?)null, stSkipped = code.skipped > 0 ? code.skipped : (int?)null,
-            note = "Окончательно (типы данных в связях, экраны) — «Компилировать и проверить»." };
+            note = "Полная компиляция (типы данных в связях, экраны, каналы) — editor_compile." };
     }
 
     static readonly string[] ValueLinkTypes = { "MasterSCADA.ReadValue", "MasterSCADA.WriteValue" };
@@ -1415,33 +1432,6 @@ public sealed partial class Ops
             if (x.ItemType.TypeName == "MasterSCADA.HMI.ProjectIncludedLibraries") return type;
         }
         return null;
-    }
-
-    // A scale setting («<атрибут>.Настройки шкалы.Сообщение при включении» etc.) reading a program parameter
-    // (CONV.Параметры.LINK_S) compiles inside a library type but not in a single object of «Объекты»: the compiler
-    // reports «Не удалось установить связь с '…CONV.Параметры.LINK_S'».
-    List<string> ScaleProgramLinks(int limit)
-    {
-        var found = new List<string>();
-        foreach (var i in AllItems())
-        {
-            if (i.ItemType.TypeName != "MasterSCADA.Scale.Var" || InLib(i)) continue;
-            foreach (var l in i.LinksExceptOwn)
-            {
-                if (l.LinkType.TypeName != "MasterSCADA.ReadValue") continue;
-                var other = l.GetOtherItem(i);
-                if (other == null || !InProgram(other)) continue;
-                found.Add($"Настройка шкалы '{i.FullName}' читает параметр программы '{other.FullName}' (id {i.Id} ← {other.Id}) в объекте вне типа библиотеки. Компилятор: «Не удалось установить связь». Задайте текст значением или сделайте объект экземпляром типа, где эта связь компилируется.");
-                if (found.Count >= limit) return found;
-            }
-        }
-        return found;
-    }
-    static bool InProgram(ItemInstance i)
-    {
-        for (var x = i.Parent; x != null; x = x.Parent)
-            if (x.ItemType.TypeName.StartsWith("MasterSCADA.Program.Program") && x.ItemType.TypeName != "MasterSCADA.Program.Programs") return true;
-        return false;
     }
 
     List<string> CrossTypeLinks(int limit)

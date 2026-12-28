@@ -112,7 +112,8 @@ tool_timeout_sec = 120
 |---|---|
 | Поиск и чтение | `editor_status`, `editor_find`, `editor_tree`, `editor_window`, `editor_get`, `editor_links`, `editor_types` |
 | Правка | `editor_edit` (пакет операций одной транзакцией), `editor_text` (поиск и замена по проекту), `editor_script` (C# внутри редактора) |
-| Проверка | `editor_check`, `editor_audit`, `editor_compare`, `editor_preview` |
+| Проверка | `editor_check`, `editor_compile` (полная компиляция), `editor_audit`, `editor_compare`, `editor_preview` |
+| Проекты | `editor_project` (список, открыть, закрыть) |
 | Сохранение и откат | `editor_save`, `editor_undo`, `editor_backup` |
 | Прочее в редакторе | `editor_export` (выгрузка в файл), `editor_open` (показать элемент в дереве) |
 | Без редактора | `project_list`, `project_elements` (снимки сборок), `project_tables`, `project_table_read`, `project_table_patch` (CSV), `opc_browse`, `opc_read` (чтение тегов по OPC UA) |

@@ -118,8 +118,7 @@ try {
   const pic = (await call('editor_get', { id: img.element.id, filter: 'Изображение' }))[0];
   assert.ok(JSON.stringify(pic.props).includes('LIVE_CHECK_SVG'), 'Картинка не ссылается на ресурс');
   // Converter: on a «Текст» link of the project (3.3+ checks the target type), and as part of a repeated bind of the same parameter (dry runs).
-  const conn = (await call('editor_find', { kind: 'connection', root: windows.rows[0].path.split('.').slice(0, 2).join('.'), query: 'Текст', limit: 200 })).rows
-    .find(r => !/цвет|размер|шрифт/i.test(r.path.split('.').at(-1)) && !/цвет/i.test(r.name ?? ''));
+  const conn = (await call('editor_find', { kind: 'connection', root: 'Объекты', query: 'Текст', exact: true, limit: 1 })).rows[0];
   if (conn) {
     const conv = { type: 'point', map: { True: 'АВАРИЯ', False: 'НОРМА' }, default: '—' };
     const cv = await call('editor_edit', { dryRun: true, verbose: true, ops: [{ op: 'converter', id: conn.id, converter: conv }] });
@@ -131,6 +130,24 @@ try {
       assert.ok(b.results[0].conv?.startsWith('point: True→АВАРИЯ, False→НОРМА; default=—'), 'bind не задал конвертер');
     } else console.log('bind+converter не проверен: у привязки нет концов', JSON.stringify(ends));
   } else console.log('В проекте нет привязок окон: converter не проверен');
+
+  // 3.8: a copied «Программы» folder stays visible to the compiler, and a full build sees the code inside it.
+  const programs = (await call('editor_find', { root: 'Объекты', types: ['Program.Programs'], limit: 1 })).rows[0];
+  if (programs) {
+    await call('editor_edit', { description: 'live-check 3.8', ops: [
+      { op: 'create', parent: 'Объекты', type: 'Object', name: 'LIVE_CHECK_OBJ' },
+      { op: 'copy', id: programs.id, parent: '$0.Ресурсы', name: 'Программы', links: false },
+    ] });
+    undo++;
+    const code = (await call('editor_find', { root: 'Объекты.LIVE_CHECK_OBJ', types: ['Program.POUAlgoritm.ST'], limit: 1 })).rows[0];
+    if (code) {
+      const st = await call('editor_edit', { ops: [{ op: 'st', id: code.id, text: 'LIVE_CHECK_NO_VAR := 1;\n' }] });
+      undo++;
+      assert.match(st.warnings.join(), /LIVE_CHECK_NO_VAR/, 'op st не сообщила об ошибке ST');
+      const build = await call('editor_compile', {});
+      assert.ok(!build.ok && /LIVE_CHECK_NO_VAR/.test(build.errors.join()), 'компиляция не увидела код скопированной программы');
+    }
+  } else console.log('В проекте нет папок «Программы»: компиляция не проверена');
 
   await call('editor_undo', { steps: undo }); undo = 0;
   assert.equal((await call('editor_find', { root: win.id, query: 'LIVE_CHECK' })).total, 0);

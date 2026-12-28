@@ -7,7 +7,7 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace MasterScadaMcp;
 
-sealed record Script(MethodInfo? Run, bool CheckOnly, bool ReadOnly);
+sealed record Script(MethodInfo? Run, bool CheckOnly, bool ReadOnly, bool All);
 
 public sealed partial class Ops
 {
@@ -34,7 +34,7 @@ public sealed partial class Ops
     {
         string code = Str(a, "code") ?? throw new McpError("Не задан code.");
         var run = Build(code);
-        return new Script(run, Bool(a, "checkOnly"), Bool(a, "readOnly"));
+        return new Script(run, Bool(a, "checkOnly"), Bool(a, "readOnly"), code.Contains("GetAllItems"));
     }
 
     static MethodInfo Build(string code)
@@ -59,6 +59,8 @@ public sealed partial class Ops
         object? result;
         using (var transaction = P.ActionManager.CreateTransaction("MCP: C# скрипт"))
         {
+            // A lazily loaded project adds items while a script enumerates them.
+            if (script.All) AllItems();
             Api.Use(P);
             try { result = script.Run!.Invoke(null, new object[] { P }); }
             finally { Api.Use(null); }
