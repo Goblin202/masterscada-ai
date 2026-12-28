@@ -1,6 +1,6 @@
 {
   "name": "masterscada-4d-mcp",
-  "version": "3.6.1",
+  "version": "3.7.0",
   "description": "MCP server for editing MasterSCADA 4D projects open in the editor",
   "license": "MIT",
   "repository": "github:Goblin202/masterscada-ai",

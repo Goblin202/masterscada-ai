@@ -26,7 +26,7 @@ public sealed partial class Ops
             if (top.Count == 1) { current = top[0]; continue; }
             if (top.Count > 1) throw new McpError($"В '{PathOf(scheme)}' несколько элементов '{name}': {string.Join(", ", top.Select(t => t.Id))}.");
             var deep = Subtree(scheme).Where(i => i.DisplayName == name && i.Parent?.ItemType.TypeName is ElementsType or "GroupItem" or TabControlElementsType).Take(5).ToList();
-            if (deep.Count == 0) throw new McpError($"В '{PathOf(current)}' нет элемента '{name}'.");
+            if (deep.Count == 0) throw new McpError($"В '{PathOf(current)}' нет элемента '{name}'.{DidYouMean(name, Subtree(scheme).Where(i => i.Parent?.ItemType.TypeName is ElementsType or "GroupItem" or TabControlElementsType).Select(i => i.DisplayName))}");
             if (deep.Count > 1) throw new McpError($"Элемент '{name}' есть в нескольких панелях: {string.Join("; ", deep.Select(d => d.Id + " " + RelTo(d, current)))}. Укажите путь через /: окно/панель/{name}.");
             current = deep[0];
         }

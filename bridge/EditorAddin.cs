@@ -164,19 +164,40 @@ public sealed class EditorAddin : IMS4DAddin
         if (p == null || o == null || p.Disposing) throw new McpError("В редакторе не открыт проект.", "no-project");
         if (projectId != null && projectId != p.ProjectId)
             throw new McpError($"В редакторе открыт другой проект: {p.Name}.", "project-changed");
+        if (method == "close") return Close(p, args);
         o.PreloadInBackground();
         return o.Execute(method, args, prepared);
+    }
+
+    // Closes the editor window the way its own «Закрыть» does, minus the question: what to do with unsaved changes is said
+    // by the caller. The window closes after the response has been sent.
+    object Close(ProjectInstance p, JsonElement args)
+    {
+        bool Flag(string k) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.True;
+        bool save = Flag("save"), discard = Flag("discard");
+        var store = p.StoreProjectService;
+        p.FireSaveCheckpoint();
+        bool changed = store.ProjectChangedSinceSave;
+        if (changed && !save && !discard) throw new McpError($"В проекте '{p.Name}' есть несохранённые изменения. Укажите save=true или discard=true.", "unsaved");
+        if (changed && save) store.SaveProject();
+        else if (changed) store.UndoChangesSinceSave();
+        var window = System.Windows.Application.Current?.MainWindow ?? throw new McpError("Не найдено окно редактора.");
+        // After UndoChangesSinceSave the project still counts as changed, and the window would ask anyway. The project is
+        // closed first, as the editor itself does before opening another one: without a project there is nothing to ask.
+        var closeProject = window.GetType().GetMethod("CloseProject", Type.EmptyTypes);
+        _ = Task.Delay(300).ContinueWith(_ => dispatcher!.BeginInvoke(new Action(() => { closeProject?.Invoke(window, null); window.Close(); })));
+        return new { closed = p.Name, saved = changed && save, discarded = changed && !save, pid = Environment.ProcessId };
     }
 
     object Status(ProjectInstance? p, Ops? o)
     {
         if (p == null || o == null) return new { protocol = Protocol, project = (string?)null };
         o.PreloadInBackground();
-        bool readOnly = false; string? location = null;
-        try { location = p.StoreProjectService.Location; readOnly = p.StoreProjectService.OpenedAsReadOnly || p.StoreProjectService.IsProjectReadOnly; } catch { }
+        bool readOnly = false; bool? unsaved = null; string? location = null;
+        try { location = p.StoreProjectService.Location; readOnly = p.StoreProjectService.OpenedAsReadOnly || p.StoreProjectService.IsProjectReadOnly; unsaved = p.StoreProjectService.ProjectChangedSinceSave; } catch { }
         return new
         {
-            protocol = Protocol, project = p.Name, projectId = p.ProjectId, location, readOnly,
+            protocol = Protocol, project = p.Name, projectId = p.ProjectId, location, readOnly, unsaved,
             items = p.ProjectItemsCount, allItemsLoaded = p.IsAllItemsLoaded,
             canUndo = p.ActionManager.CanUndo, canRedo = p.ActionManager.CanRedo, backup = o.BackupFile,
             bridge = typeof(Ops).Assembly.GetName().Version?.ToString(3), ops = Ops.EditOps,

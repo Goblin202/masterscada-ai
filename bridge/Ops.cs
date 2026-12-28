@@ -191,7 +191,7 @@ public sealed partial class Ops
                 throw new McpError($"Ссылка {head} не указывает на элемент, созданный ранее в этом пакете.");
             var created = ById(refs[n]);
             if (dot < 0) return created;
-            return DescendOne(created, s[(dot + 1)..]) ?? throw new McpError($"В '{created.FullName}' нет '{s[(dot + 1)..]}'.");
+            return DescendOne(created, s[(dot + 1)..]) ?? throw new McpError($"В '{created.FullName}' нет '{s[(dot + 1)..]}'.{PathHint(created, s[(dot + 1)..])}");
         }
         if (long.TryParse(s, out var id)) return ById(id);
         // "<id>.Относительный.Путь" ("125585.Параметры"): a descendant of the item with that id. No root is named by digits.
@@ -199,7 +199,7 @@ public sealed partial class Ops
         if (d0 > 0 && long.TryParse(s[..d0], out var baseId))
         {
             var from = ById(baseId);
-            return DescendOne(from, s[(d0 + 1)..]) ?? throw new McpError($"В '{from.FullName}' нет '{s[(d0 + 1)..]}'.");
+            return DescendOne(from, s[(d0 + 1)..]) ?? throw new McpError($"В '{from.FullName}' нет '{s[(d0 + 1)..]}'.{PathHint(from, s[(d0 + 1)..])}");
         }
         return ByPath(s);
     }
@@ -224,7 +224,7 @@ public sealed partial class Ops
         // Walking children by name also finds items created earlier in the same transaction.
         found ??= Descend(P.RootItem, path);
         found ??= AllItems().FirstOrDefault(i => i.FullName == path);
-        return found ?? throw new McpError($"Не найден элемент по пути '{path}'. Используйте editor_find.");
+        return found ?? throw new McpError($"Не найден элемент по пути '{path}'.{PathHint(P.RootItem, path)}");
     }
 
     // Batch defaults for place/image: upsert ("update" | "skip") and preserve (props never overwritten on existing elements).
@@ -370,6 +370,7 @@ public sealed partial class Ops
         return new
         {
             total = found.Length, offset, root = root == null ? null : PathOf(root),
+            hint = found.Length == 0 ? NothingFound(query, root) : null,
             rows = found.Skip(offset).Take(limit).Select(i => new
             {
                 id = i.Id, type = Short(i.ItemType.TypeName), path = RelTo(i, root),
@@ -590,7 +591,7 @@ public sealed partial class Ops
                     bool rawOk;
                     try { rawOk = RawSet(i, d, p.Value, changed); } catch (Exception re) when (re is not McpError) { rawOk = false; }
                     if (!rawOk)
-                        throw new McpError($"Свойство '{p.Name}' ({Clean(d.Name)}, {d.PropertyType.Name}) у {i.Id} '{i.DisplayName}': {ex.GetBaseException().Message}");
+                        throw new McpError($"Свойство '{p.Name}' ({Clean(d.Name)}, {d.PropertyType.Name}) у {i.Id} '{i.DisplayName}': {ValueError(d.PropertyType, p.Value, ex)}");
                 }
                 continue;
             }
@@ -598,7 +599,7 @@ public sealed partial class Ops
             if (t == null)
             {
                 if (lenient) { missing?.Add(p.Name); continue; }
-                throw new McpError($"У '{i.FullName}' нет свойства '{p.Name}'. Список свойств: editor_get.");
+                throw new McpError($"У '{i.FullName}' нет свойства '{p.Name}'.{(PropertyHint(i, p.Name) is { Length: > 0 } hint ? hint : " Список свойств: editor_get names=true.")}");
             }
             if (t.ReadOnly) throw new McpError($"Свойство '{p.Name}' только для чтения.");
             if (expected.ValueKind == JsonValueKind.Object && expected.TryGetProperty(p.Name, out var e2) && !Same(i.GetPropertyValue(t), e2))
@@ -606,7 +607,7 @@ public sealed partial class Ops
             object? raw;
             try { raw = Convert(p.Value, t.ValueType, TypeDescriptor.GetConverter(t.ValueType)); }
             catch (Exception ex) when (ex is not McpError)
-            { throw new McpError($"Свойство '{p.Name}' ({t.TypeName}, {t.ValueType.Name}) у {i.Id} '{i.DisplayName}': {ex.GetBaseException().Message}"); }
+            { throw new McpError($"Свойство '{p.Name}' ({t.TypeName}, {t.ValueType.Name}) у {i.Id} '{i.DisplayName}': {ValueError(t.ValueType, p.Value, ex)}"); }
             CheckLength(i, p.Name, raw, t.TypeName == InitialValue);
             i.SetProperty(t, raw);
             changed[t.TypeName] = Wire(i.GetPropertyValue(t));
@@ -769,6 +770,9 @@ public sealed partial class Ops
         if (Has(a, "refsBase", out var rb)) foreach (var x in rb.EnumerateArray()) refs.Add(x.GetInt64());
         int baseCount = refs.Count;
         touched.Clear();
+        nameUses.Clear();
+        stTouched.Clear();
+        batchWarnings.Clear();
         batchDry = dry;
         batchUpsert = Has(a, "upsert", out var bu) ? (bu.ValueKind == JsonValueKind.True ? "update" : bu.ValueKind == JsonValueKind.String ? (bu.GetString() == "skip" ? "skip" : "update") : null) : null;
         batchPreserve = Strs(a, "preserve");
@@ -821,17 +825,21 @@ public sealed partial class Ops
                     throw new McpError($"Операция #{baseCount + dk} (action, отложена до конца пакета: target не было в начале): {b.Message} Пакет не применён.");
                 }
             }
+            CheckNames();
+            CheckTouchedSt(dry);
             var newRefs = returnRefs ? refs.Skip(baseCount).ToArray() : null;
-            if (dry) return verbose ? new { dryRun = true, applied = 0, wouldApply = results.Count, results, refs = newRefs } : Summary(results, opNames, true, full, newRefs);
+            if (dry) return verbose ? new { dryRun = true, applied = 0, wouldApply = results.Count, results, refs = newRefs, warnings = Warnings() } : Summary(results, opNames, true, full, newRefs);
             try { transaction.Commit(); }
             catch (Exception e) when (e is not McpError) { throw CommitError(e, opNames); }
-            return verbose ? new { applied = results.Count, results, saved = false, refs = newRefs } : Summary(results, opNames, false, full, newRefs);
+            return verbose ? new { applied = results.Count, results, saved = false, refs = newRefs, warnings = Warnings() } : Summary(results, opNames, false, full, newRefs);
         }
     }
 
+    string[]? Warnings() => batchWarnings.Count > 0 ? batchWarnings.Distinct().Take(30).ToArray() : null;
+
     // editor_edit operations of this bridge (editor_status shows them: the server schema may be older or newer than the DLL).
     public static readonly string[] EditOps = { "set", "rename", "create", "place", "copy", "instance", "copyprops", "relink", "move", "delete",
-        "link", "unlink", "bind", "st", "clear", "action", "style", "converter", "image", "tab", "pens", "filters", "order" };
+        "link", "unlink", "bind", "st", "clear", "action", "style", "converter", "image", "tab", "pens", "filters", "order", "layer" };
 
     bool Resolvable(JsonElement r, List<long> refs)
     {
@@ -869,7 +877,7 @@ public sealed partial class Ops
         var created = new Dictionary<string, long>();
         var details = new List<object>();
         int bindConverters = 0, linkConverters = 0, detailsTotal = 0, updated = 0, kept = 0, rebound = 0;
-        var warnings = new List<string>();
+        var warnings = new List<string>(batchWarnings);
         void Collect(JsonElement e)
         {
             if (e.ValueKind == JsonValueKind.Array) { foreach (var x in e.EnumerateArray()) Collect(x); return; }
@@ -959,7 +967,10 @@ public sealed partial class Ops
             {
                 var i = Item(a, "id", refs);
                 if (Has(a, "expected", out var old) && old.GetString() != i.DisplayName) throw new McpError($"Имя изменилось: сейчас '{i.DisplayName}'.");
-                i.DisplayName = Unique(i.Parent, Str(a, "name") ?? throw new McpError("Не задано name."), i);
+                var newName = Unique(i.Parent, Str(a, "name") ?? throw new McpError("Не задано name."), i);
+                WatchName(i, newName, Bool(a, "updateSt"));
+                i.DisplayName = newName;
+                paths.Clear();
                 return (Row(i), i.Id);
             }
             case "create":
@@ -1063,6 +1074,7 @@ public sealed partial class Ops
                 if (t == null || t.ReadOnly) throw new McpError($"У '{i.FullName}' нет свойства текста ST.");
                 i.SetProperty(t, text, fireEvent: true, explicitProperty: true);
                 var locals = Bool(a, "autoLocals") ? AutoLocals(i, text) : null;
+                stTouched[i] = currentOp;
                 return (new { id = i.Id, path = i.FullName, chars = text.Length, lines = text.Split("\r\n").Length, locals }, i.Id);
             }
             case "instance":
@@ -1098,6 +1110,7 @@ public sealed partial class Ops
             {
                 var i = Item(a, "id", refs);
                 i.ManagementService.MoveTo(Item(a, "parent", refs));
+                paths.Clear();
                 return (Row(i), i.Id);
             }
             case "delete":
@@ -1106,6 +1119,9 @@ public sealed partial class Ops
                 if (Has(a, "expected", out var old) && old.GetString() != i.DisplayName) throw new McpError($"Имя изменилось: сейчас '{i.DisplayName}'.");
                 if (!i.ManagementService.CanDelete()) throw new McpError($"Удаление '{i.FullName}' запрещено моделью проекта.");
                 var row = Row(i);
+                WatchName(i, null, false);
+                // Elements of a window lose their own bindings with them: that is expected, not worth a warning.
+                if (i.Parent?.ItemType.TypeName is not (ElementsType or "GroupItem") && !InsideViewElement(i) && CutLinks(i) is { } cut) batchWarnings.Add($"#{currentOp}: {cut}");
                 i.ManagementService.Delete();
                 return (new { deleted = row }, 0);
             }
@@ -1172,6 +1188,7 @@ public sealed partial class Ops
             case "image": { var r = Image(a, refs, out var id); return (r, id); }
             case "action": { var r = EventAction(a, refs, out var id); return (r, id); }
             case "style": { var r = Style(a, refs, out var id); return (r, id); }
+            case "layer": { var r = Layer(a, refs, out var id); return (r, id); }
             case "tab": { var r = Tab(a, refs, out var id); return (r, id); }
             case "pens": { var r = Pens(a, refs, out var id); return (r, id); }
             case "filters": { var r = Filters(a, refs, out var id); return (r, id); }
@@ -1233,8 +1250,10 @@ public sealed partial class Ops
     {
         string find = Str(a, "find") ?? "";
         if (find.Length == 0) throw new McpError("Пустая строка поиска.");
+        bool search = !Has(a, "replace", out _);
         string replacement = Str(a, "replace") ?? "";
         bool exact = Bool(a, "exact"), apply = Bool(a, "apply"), ignoreCase = Bool(a, "ignoreCase");
+        if (apply && search) throw new McpError("apply без replace.");
         var cmp = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var filter = Strs(a, "properties").ToHashSet();
         var root = Has(a, "root", out var r) ? Item(r) : null;
@@ -1264,7 +1283,7 @@ public sealed partial class Ops
             string rootPath = root == null ? "" : PathOf(root) + ".";
             return new
             {
-                count = changes.Count, previewHash = hash, root = root == null ? null : PathOf(root),
+                count = changes.Count, previewHash = search ? null : hash, root = root == null ? null : PathOf(root),
                 byProperty = changes.GroupBy(c => c.property).ToDictionary(g => g.Key, g => g.Count()),
                 rows = changes.Skip(offset).Take(limit).Select(c =>
                 {
@@ -1278,7 +1297,7 @@ public sealed partial class Ops
                         c.property,
                         n = exact ? 1 : Occurrences(c.old, f, cmp),
                         old = Fragment(c.old, at, exact ? c.old.Length : f.Length),
-                        @new = Fragment(c.value, at, exact ? c.value.Length : rep.Length),
+                        @new = search ? null : Fragment(c.value, at, exact ? c.value.Length : rep.Length),
                     };
                 }).ToArray(),
             };
@@ -1361,6 +1380,14 @@ public sealed partial class Ops
 
     object Check(JsonElement a)
     {
+        int limit = Int(a, "limit", 100, 1, 5000);
+        var root = Has(a, "root", out _) ? Item(a, "root") : null;
+        bool st = !Has(a, "st", out var stArg) || stArg.ValueKind != JsonValueKind.False;
+        // The compiler works on the tree as is; the transaction only guarantees that nothing of it stays.
+        (int programs, int skipped, List<string> errors) code = default;
+        if (st || root != null) using (P.ActionManager.CreateTransaction("MCP: проверка ST")) code = CheckSt(root);
+        if (root != null)
+            return new { root = PathOf(root), count = code.errors.Count, errors = code.errors.Take(limit).ToArray(), stPrograms = code.programs, stSkipped = code.skipped > 0 ? code.skipped : (int?)null };
         var errors = P.ManagementService.CheckProject().Select(e => e.ToString()).ToList();
         // CheckProject does not see what the compiler (Translator.Project.TaskCompiler.AddErrorLink) rejects in
         // «Ошибки проекта»: a value link leaving a library object type, e.g. an alarm of СЧЁТЧИК_ЭЛ reading an attribute
@@ -1369,10 +1396,11 @@ public sealed partial class Ops
         errors.AddRange(links);
         var scale = ScaleProgramLinks(200);
         errors.AddRange(scale);
-        int limit = Int(a, "limit", 100, 1, 5000);
+        if (code.errors != null) errors.AddRange(code.errors);
         return new { count = errors.Count, errors = errors.Take(limit).ToArray(), crossTypeLinks = links.Count > 0 ? links.Count : (int?)null,
             scaleProgramLinks = scale.Count > 0 ? scale.Count : (int?)null,
-            note = "Компилятор редактора проверяет больше (ST, типы данных): окончательно — «Компилировать и проверить»." };
+            stPrograms = st ? code.programs : (int?)null, stErrors = code.errors?.Count > 0 ? code.errors.Count : (int?)null, stSkipped = code.skipped > 0 ? code.skipped : (int?)null,
+            note = "Окончательно (типы данных в связях, экраны) — «Компилировать и проверить»." };
     }
 
     static readonly string[] ValueLinkTypes = { "MasterSCADA.ReadValue", "MasterSCADA.WriteValue" };

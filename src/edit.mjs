@@ -11,17 +11,23 @@ export const CHUNK = 1000;
 export const CREATED_INLINE = 50;
 
 // Keys whose values are item references; "$n" in them is shifted when opsFile follows inline ops.
-const REF_KEYS = ['id', 'ids', 'parent', 'source', 'to', 'from', 'root', 'target'];
-const REF = /^\$(\d+)(\..*)?$/s;
+// Every form counts: "$3", "$3.Путь", "$3/элемент", "$3#Параметр".
+const REF_KEYS = ['id', 'ids', 'parent', 'source', 'to', 'from', 'root', 'target', 'library', 'above', 'below'];
+const REF = /^\$(\d+)(?=$|[./#])/;
 
-function shiftRefs(o, by) {
+export function shiftRefs(o, by) {
   if (!by) return o;
-  const shift = v => typeof v === 'string' && REF.test(v) ? v.replace(REF, (_, n, rest = '') => `$${Number(n) + by}${rest}`) : v;
+  const shift = v => typeof v === 'string' ? v.replace(REF, (_, n) => `$${Number(n) + by}`) : v;
   const r = { ...o };
   for (const k of REF_KEYS) if (k in r) r[k] = Array.isArray(r[k]) ? r[k].map(shift) : shift(r[k]);
-  if (r.remap && typeof r.remap === 'object') r.remap = Object.fromEntries(Object.entries(r.remap).map(([k, v]) => [k, shift(v)]));
+  if (r.remap && typeof r.remap === 'object') r.remap = Object.fromEntries(Object.entries(r.remap).map(([k, v]) => [shift(k), shift(v)]));
+  if (Array.isArray(r.pens)) r.pens = r.pens.map(p => ({ ...p, to: shift(p.to) }));
   return r;
 }
+
+// Generators leave notes in their files ("_comment"): keys starting with "_" are not part of the operation.
+const withoutNotes = o => o && typeof o === 'object' && !Array.isArray(o)
+  ? Object.fromEntries(Object.entries(o).filter(([k]) => !k.startsWith('_'))) : o;
 
 export async function prepareEdit({ opsFile, ...args }, opSchema) {
   let ops = args.ops ?? [];
@@ -31,7 +37,8 @@ export async function prepareEdit({ opsFile, ...args }, opSchema) {
     let data;
     try { data = JSON.parse((await readFile(opsFile, 'utf8')).replace(/^﻿/, '')); }
     catch (e) { throw Error(`opsFile: ${e.message}`); }
-    const parsed = z.array(opSchema).min(1).max(MAX_OPS).safeParse(Array.isArray(data) ? data : data?.ops);
+    const list = Array.isArray(data) ? data : data?.ops;
+    const parsed = z.array(opSchema).min(1).max(MAX_OPS).safeParse(Array.isArray(list) ? list.map(withoutNotes) : list);
     if (!parsed.success)
       throw Error(`opsFile ${path.basename(opsFile)}: ` + parsed.error.issues.slice(0, 5).map(i => `#${i.path.join('.')}: ${i.message}`).join('; '));
     // "$n" inside the file counts from the file's first op, whatever is passed inline before it.
@@ -100,7 +107,12 @@ export async function runEdit(call, session, { quiet, createdFile, createdMode, 
       for (const [op, n] of Object.entries(r.ops ?? {})) result.ops[op] = (result.ops[op] ?? 0) + n;
       // Keys are unique within a part; a key repeated by a later part gets its id appended, nothing is overwritten.
       for (const [key, id] of Object.entries(r.created ?? {})) if (result.created[key] !== id) result.created[key in result.created ? `${key} #${id}` : key] = id;
-      result.bindConverters = (result.bindConverters ?? 0) + (r.bindConverters ?? 0) || undefined;
+      for (const c of ['bindConverters', 'linkConverters', 'updated', 'kept', 'existingLinks']) result[c] = (result[c] ?? 0) + (r[c] ?? 0) || undefined;
+      // "#k: …" counts from the part's first op.
+      for (const w of r.warnings ?? []) {
+        const text = w.replace(/^#(\d+)/, (_, n) => `#${Number(n) + k * chunk}`);
+        if ((result.warnings ??= []).length < 10 && !result.warnings.includes(text)) result.warnings.push(text);
+      }
       result.detailsTotal = (result.detailsTotal ?? 0) + (r.detailsTotal ?? r.details?.length ?? 0);
       if (r.results) (result.results ??= []).push(...r.results);
       for (const d of r.details ?? []) if (result.details.length < 10) result.details.push({ ...d, k: d.k + k * chunk });
@@ -122,7 +134,8 @@ export async function runEdit(call, session, { quiet, createdFile, createdMode, 
     // quiet: counters only (errors still come as errors).
     if (quiet) { delete result.details; delete result.detailsTotal; }
     if (count) {
-      result.createdCount = count;
+      // upsert: elements that were already there are in the {key: id} map too, but nothing was created for them.
+      result.createdCount = Math.max(0, count - (result.updated ?? 0) - (result.kept ?? 0));
       if (quiet || createdFile) delete result.created;
       else if (count > CREATED_INLINE) {
         result.created = Object.fromEntries(Object.entries(created).slice(0, CREATED_INLINE));

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { z } from 'zod';
-import { prepareEdit } from '../src/edit.mjs';
+import { prepareEdit, shiftRefs } from '../src/edit.mjs';
 
 const op = z.discriminatedUnion('op', [
   z.object({ op: z.literal('set'), id: z.number(), props: z.record(z.string(), z.any()) }),
@@ -122,4 +122,29 @@ test('createdMode merge keeps keys from earlier batches; quiet drops details', a
   assert.deepEqual(JSON.parse(await (await import('node:fs/promises')).readFile(f, 'utf8')), { '1/a': 1, '1/b': 5, '2/a': 6 });
   assert.equal(r.createdFileTotal, 3);
   assert.equal(r.details, undefined);
+});
+
+test('every form of "$n" is shifted: path, element name, parameter, pens, layer anchors', () => {
+  const r = shiftRefs({ op: 'x', id: '$0/btn', parent: '$1.Ресурсы.Окна', target: '$2#Сообщение', above: '$3', pens: [{ to: '$4.T' }],
+    remap: { '$5': '$6' }, text: '$0', props: { Текст: '$1' } }, 10);
+  assert.deepEqual(r, { op: 'x', id: '$10/btn', parent: '$11.Ресурсы.Окна', target: '$12#Сообщение', above: '$13', pens: [{ to: '$14.T' }],
+    remap: { '$15': '$16' }, text: '$0', props: { Текст: '$1' } });
+  assert.equal(shiftRefs({ id: '$1x' }, 5).id, '$1x', 'не ссылка');
+});
+
+test('notes ("_comment") in opsFile are ignored', async () => {
+  const f = path.join(dir, 'notes.json');
+  const strict = z.discriminatedUnion('op', [z.strictObject({ op: z.literal('set'), id: z.number() })]);
+  await writeFile(f, JSON.stringify([{ op: 'set', id: 1, _comment: 'кнопка' }]));
+  assert.deepEqual((await prepareEdit({ opsFile: f }, strict)).ops, [{ op: 'set', id: 1 }]);
+  await writeFile(f, JSON.stringify([{ op: 'set', id: 1, comment: 'кнопка' }]));
+  await assert.rejects(prepareEdit({ opsFile: f }, strict), /comment/);
+});
+
+test('warnings and counters of all parts reach the answer, numbered through the whole batch', async () => {
+  const ops = Array.from({ length: 5 }, (_, i) => ({ op: 'set', id: i + 1 }));
+  const bridge = async a => ({ applied: a.ops.length, ops: { set: a.ops.length }, refs: a.ops.map(o => o.id), updated: 1, warnings: ['#1: осталось в ST'] });
+  const r = await runEdit(bridge, async () => ({ addinVersion: '9.0' }), { ops, chunk: 2 });
+  assert.equal(r.updated, 3);
+  assert.deepEqual(r.warnings, ['#1: осталось в ST', '#3: осталось в ST', '#5: осталось в ST']);
 });

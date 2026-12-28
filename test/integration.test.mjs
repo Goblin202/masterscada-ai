@@ -36,7 +36,7 @@ async function fixture(t, env = {}) {
 test('stdio: снимок проекта, CSV в Windows-1251 и защита исходника', async t => {
   const { tmp, client, call } = await fixture(t);
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 26);
+  assert.equal(tools.length, 27);
   for (const n of ['editor_links', 'editor_compare']) assert.equal(tools.find(t=>t.name===n).annotations.readOnlyHint, true);
   const ops = JSON.stringify(tools.find(t=>t.name==='editor_edit').inputSchema);
   for (const o of ['instance', 'copyprops', 'relink', 'dryRun', 'times', 'opsFile', 'verbose', 'remap', '"st"', '"clear"', '"action"', '"style"', 'quiet', 'createdFile', 'chunk']) assert.ok(ops.includes(o), o);

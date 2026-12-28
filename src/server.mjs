@@ -1,10 +1,12 @@
 import { Console } from 'node:console';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { MAX_OPS, prepareEdit as prepareEditOps, runEdit } from './edit.mjs';
 import { editorCall, editorSession, editorSessions } from './editor.mjs';
 import { formatResult } from './format.mjs';
+import { closeProject, openProject, projects } from './launch.mjs';
 import { CHECKS, index as auditIndex, projectStats, readDump, runAudit, windowStats } from './audit.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -27,7 +29,7 @@ const instructions = `MasterSCADA 4D: правка открытого в ред�
 Изменения не пишутся на диск до editor_save; editor_undo отменяет пакет целиком.
 Экономия контекста (каждый ответ остаётся в контексте до конца сессии): запрашивайте минимум — root/query/filter, небольшой limit, props=false, links=false; не читайте окно целиком ради одного элемента (editor_get по id); объединяйте правки в один editor_edit; в editor_script возвращайте только нужные поля/счётчики, не дампы. Ответы длиннее лимита обрезаются. Типы в ответах — без префикса «MasterSCADA.». Не делайте скриншоты редактора — состояние окна даёт editor_window.`;
 
-const SERVER_VERSION = '3.6.1';
+const SERVER_VERSION = '3.7.0';
 const server = new McpServer({ name: 'masterscada-4d', version: SERVER_VERSION }, { instructions });
 
 function tool(name, description, inputSchema, fn, { readOnly = true, destructive = false } = {}) {
@@ -40,12 +42,19 @@ function tool(name, description, inputSchema, fn, { readOnly = true, destructive
 
 // Some clients send booleans as the strings "true"/"false".
 const bool = () => z.preprocess(v => v === 'true' ? true : v === 'false' ? false : v, z.boolean());
-const ref = z.union([z.number().int().positive(), z.string().min(1).max(4096)])
-  .describe('id элемента, полный путь ("Объекты.PV.Ресурсы.Окна.PV1"), "$n" — элемент, созданный операцией n этого пакета, "$n.Путь.Внутри" — его дочерний (атрибут нового экземпляра), "<id>.Путь.Внутри" ("125585.Параметры"), или "<id окна>/<имя элемента>" ("62261/nav_4", через / дальше — внутри панели); "<ссылка>#<параметр>" — параметр элемента по подписи, создаётся при отсутствии ("Объекты.КНС.Авария#Сообщение при включении")');
+// The forms of a reference are described where a model starts from (editor_get id, the editor_edit description), not in
+// each of ~60 places: tool schemas are paid for by every session.
+const REF_FORMS = 'id, полный путь ("Объекты.PV.Ресурсы.Окна.PV1"), "<id>.Путь.Внутри" ("125585.Параметры"), "<id окна>/<имя элемента>" ("62261/nav_4", через / дальше — внутри панели), "<ссылка>#<параметр>" — параметр по подписи, создаётся при отсутствии ("Объекты.КНС.Авария#Сообщение при включении")';
+const ref = z.union([z.number().positive(), z.string().min(1)]);
+// Validated like `schema`, shown to the model as a bare description.
+const brief = (schema, text) => z.unknown().superRefine((v, ctx) => {
+  const r = schema.safeParse(v);
+  if (!r.success) for (const i of r.error.issues) ctx.addIssue({ code: 'custom', path: i.path, message: i.message });
+}).describe(text);
 const project = { project: z.string().max(256).optional().describe('Имя проекта, если открыто несколько редакторов') };
 const page = { offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(1000).optional() };
-const scalar = z.union([z.string().max(262144), z.number(), bool(), z.null()]);
-const props = z.record(z.string(), scalar).describe('Свойства по техническому имени или подписи; параметр окна с занятым именем (Icon, Value) — тот же ключ или явно "param:Icon"');
+const isScalar = v => v === null || ['string', 'number', 'boolean'].includes(typeof v);
+const props = z.record(z.string(), z.unknown().refine(isScalar, 'Значение свойства — строка, число, true/false или null'));
 const call = (method, opts) => ({ project: p, ...args }) => editorCall(method, args, { project: p, ...opts });
 // Set below, after the op schema: merges opsFile into ops and inlines st file contents.
 let prepareEdit;
@@ -67,6 +76,12 @@ tool('editor_status', 'Открытый в редакторе проект: им
     }
     catch (e) { if (!e.code) throw e; return { editors, current: null, code: e.code }; }
   });
+
+tool('editor_project', 'Проекты на этом ПК: list — список папки Projects (размер, дата, открыт ли), open — открыть проект в новом окне редактора (запускает редактор сам, мышь не нужна; уже открытый не дублирует), close — закрыть окно с проектом. Есть несохранённые изменения — close требует save=true или discard=true.',
+  { action: z.enum(['list', 'open', 'close']), project: z.string().max(1024).optional().describe('Имя проекта или путь к его папке; для close — имя открытого'),
+    save: bool().optional(), discard: bool().optional().describe('close: закрыть, потеряв несохранённые изменения') },
+  ({ action, project: p, save, discard }) => action === 'list' ? projects() : action === 'open' ? openProject(p) : closeProject(p, { save, discard }),
+  { readOnly: false, destructive: true });
 
 tool('editor_find', 'Быстрый поиск элементов проекта. query — подстрока имени (с точкой — подстрока полного пути). kind: window — все окна, element — элементы на схемах, panel, connection — привязки, library — окна библиотек для вставки (кнопки, тексты, индикаторы). Строки: id, type, path (имя — последний сегмент пути; при root путь относительно root). limit по умолчанию 50.',
   { ...project, query: z.string().max(1024).optional(), kind: z.enum(['window', 'element', 'panel', 'connection', 'library']).optional(),
@@ -102,87 +117,90 @@ tool('editor_window', 'Содержимое окна или панели одн�
   call('window'));
 
 tool('editor_get', 'Свойства элементов как в панели свойств редактора, текущие (в т.ч. унаследованные) значения: props = {категория: {подпись: значение}}, ro — подписи только для чтения. Подписи принимает editor_edit set; повторяющаяся подпись дана как «Подпись [Тех.Имя]». Почти всегда задавайте filter — подстрока имени/подписи/категории. full=true — старый подробный формат с техническими именами; raw=true — только явно сохранённые свойства (тех. имена). links/children — связи и дочерние. unset — параметры элемента библиотеки, ещё не показанные в панели (задаются set по подписи); conv — конвертер, если это привязка.',
-  { ...project, id: ref.optional(), ids: z.array(ref).max(200).optional(), filter: z.string().max(256).optional(),
+  { ...project, id: ref.optional().describe(REF_FORMS), ids: z.array(ref).max(200).optional(), filter: z.string().max(256).optional(),
     raw: bool().optional(), full: bool().optional(), links: bool().optional(), children: bool().optional(),
     names: bool().optional().describe('Только подписи без значений: {категория: "подпись; …"} и unset — дешёвая разведка тренда/журнала перед set') },
   call('get'));
 
+const value_ = z.unknown().refine(isScalar, 'Строка, число, true/false или null');
 const converter = z.union([z.string().max(65536).describe('Готовый JSON MasterSCADA.Var.Convertation'), z.object({
   type: z.enum(['point', 'linear', 'interval', 'bit', 'none']).optional().describe('point — точечная (таблица, по умолчанию), linear — линейная, interval — интервальная, bit — битовая'),
-  map: z.record(z.string(), scalar).optional().describe('Точки «из → в»: {"True": "АВАРИЯ", "False": "НОРМА"}'),
-  points: z.array(z.tuple([scalar, scalar])).max(500).optional().describe('Точки по порядку: [[0, 135], [100, 35]] — для linear/interval'),
-  default: scalar.optional().describe('Значение, если ни одна точка не подошла'), format: z.string().max(256).optional().describe('Формат значения'),
-  bit: z.number().int().min(0).max(63).optional() })]).describe('Конвертер связи (как «Конвертер связи» во входящей связи свойства)');
+  map: z.record(z.string(), value_).optional().describe('Точки «из → в»: {"True": "АВАРИЯ", "False": "НОРМА"}'),
+  points: z.array(z.tuple([value_, value_])).max(500).optional().describe('Точки по порядку: [[0, 135], [100, 35]] — для linear/interval'),
+  default: value_.optional().describe('Значение, если ни одна точка не подошла'), format: z.string().max(256).optional().describe('Формат значения'),
+  bit: z.number().int().min(0).max(63).optional() })]).describe('Конвертер связи');
+const sameConverter = text => brief(converter, text);
 const upsert = z.union([bool(), z.enum(['update', 'skip'])]).optional()
   .describe('Элемент с таким name уже есть: update/true — обновить props (не дублировать), skip — не трогать');
 const preserve = z.array(z.string().max(512)).max(100).optional()
   .describe('Свойства, которые не перезаписывать у существующего элемента: ["X","Y","Width","Height","Геометрия"]');
 const op = z.discriminatedUnion('op', [
-  z.object({ op: z.literal('set'), id: ref.optional(), ids: z.array(ref).min(1).max(1000).optional().describe('Те же props сразу многим элементам'),
+  z.strictObject({ op: z.literal('set'), id: ref.optional(), ids: z.array(ref).min(1).max(1000).optional().describe('Те же props сразу многим элементам'),
     props: props.describe('{"Designer.Layout.X": 100, "Текст": "Пуск"} — имя или подпись свойства'),
     expected: props.optional().describe('Текущие значения для защиты от гонки') }),
-  z.object({ op: z.literal('rename'), id: ref, name: z.string().min(1).max(512), expected: z.string().optional() }),
-  z.object({ op: z.literal('place'), parent: ref.describe('Окно, панель или её «Схема»'), source: ref.describe('Окно библиотеки (editor_find kind=library)'),
+  z.strictObject({ op: z.literal('rename'), id: ref, name: z.string().min(1).max(512), expected: z.string().optional(),
+    updateSt: bool().optional().describe('true — заменить имя и в коде ST, который на него ссылается (редактор сам этого не делает; без ключа — предупреждение)') }),
+  z.strictObject({ op: z.literal('place'), parent: ref.describe('Окно, панель или её «Схема»'), source: ref.describe('Окно библиотеки (editor_find kind=library)'),
     name: z.string().max(512).optional(), props: props.optional(), upsert, preserve }),
-  z.object({ op: z.literal('copy'), id: ref, parent: ref.optional().describe('По умолчанию тот же родитель'), name: z.string().max(512).optional().describe('При times>1: {n} — номер копии'), props: props.optional(),
+  z.strictObject({ op: z.literal('copy'), id: ref, parent: ref.optional().describe('По умолчанию тот же родитель'), name: z.string().max(512).optional().describe('При times>1: {n} — номер копии'), props: props.optional(),
     times: z.number().int().min(1).max(200).optional().describe('Сколько копий'),
     step: z.record(z.string(), z.number()).optional().describe('Сдвиг числовых свойств на каждую копию, например {"Y": 40}'),
     links: bool().optional().describe('false — убрать внешние связи, унаследованные копией от оригинала (кроме библиотеки и Reference); например копия канала без связей с атрибутами оригинала'),
     remap: z.record(z.string(), ref).optional().describe('Перенести связи копии с ветки-ключа на ту же относительную точку в ветке-значении: копия объекта, связанная с модулем-оригиналом, → с копией модуля {"Система.АРМ 1.Протоколы.LIGHT.LIGHT_12341": "$0"}') }),
-  z.object({ op: z.literal('st'), id: ref.describe('ST-алгоритм или программа/объект, в котором он один'),
+  z.strictObject({ op: z.literal('st'), id: ref.describe('ST-алгоритм или программа/объект, в котором он один'),
     text: z.string().max(1048576).optional(), file: z.string().max(1024).optional().describe('UTF-8 файл с кодом вместо text'),
     autoLocals: bool().optional().describe('Создать в «Локальные» недостающие экземпляры ФБ по именам <ФБ>_<n> из кода (TON_1 → ссылка на ФБ TON)') })
     .describe('Записать код ST (Designer.Font.Text), переводы строк → \\r\\n. MasterSCADA.Program.AlgoritmST не трогать: служебное, не откатывается'),
-  z.object({ op: z.literal('instance'), parent: ref.describe('Куда, например Объекты.VENTILATION'), source: ref.describe('Тип/объект библиотеки'),
+  z.strictObject({ op: z.literal('instance'), parent: ref.describe('Куда, например Объекты.VENTILATION'), source: ref.describe('Тип/объект библиотеки'),
     type: z.string().max(512).optional().describe('Тип экземпляра; по умолчанию как у существующих экземпляров (ObjectInstance для объектов)'),
     name: z.string().max(512).optional(), props: props.optional() }),
-  z.object({ op: z.literal('copyprops'), id: ref.describe('Откуда'), to: z.union([ref, z.array(ref).min(1).max(1000)]),
+  z.strictObject({ op: z.literal('copyprops'), id: ref.describe('Откуда'), to: z.union([ref, z.array(ref).min(1).max(1000)]),
     props: z.array(z.string().max(512)).max(100).optional().describe('Технические имена сохранённых свойств (суффикс достаточен: Convertation); без props — все сохранённые, кроме служебных') }),
-  z.object({ op: z.literal('relink'), from: ref.describe('Ветка, чьи элементы сейчас на концах связей'), to: ref.describe('Ветка-замена с теми же относительными путями'),
+  z.strictObject({ op: z.literal('relink'), from: ref.describe('Ветка, чьи элементы сейчас на концах связей'), to: ref.describe('Ветка-замена с теми же относительными путями'),
     root: ref.optional().describe('Чьи связи просматривать (по умолчанию from). Например root=модуль P38, from=объект P10, to=объект P38'),
     map: z.record(z.string(), z.string()).optional().describe('Переименования относительных путей: {"AI_WTR_VLV": "AI_EH_PWR"}'),
     skip: z.array(z.string().max(512)).max(500).optional().describe('Относительные пути внутри from, которые не трогать'),
     types: z.array(z.string().max(256)).max(20).optional(), copy: bool().optional().describe('true — добавить новые связи, старые оставить'),
     connections: bool().optional().describe('false — не трогать привязки окон') }),
-  z.object({ op: z.literal('create'), parent: ref, type: z.string().min(1).max(512).describe('Тип элемента; префикс MasterSCADA. можно опустить. Узлы, которые редактор не создаёт (Program.Programs, View.ViewDeclarationInObjects в «Ресурсы», Program.FunctionBlocks, View.StandartThemes), делаются копией самого маленького существующего с очисткой (в ответе via, copied, removed; после dryRun с копией окон — warnings: перезапустить редактор перед компиляцией)'),
+  z.strictObject({ op: z.literal('create'), parent: ref, type: z.string().min(1).max(512).describe('Тип элемента; префикс MasterSCADA. можно опустить. Узлы, которые редактор не создаёт (Program.Programs, View.ViewDeclarationInObjects в «Ресурсы», Program.FunctionBlocks, View.StandartThemes), делаются копией самого маленького существующего с очисткой (в ответе via, copied, removed; после dryRun с копией окон — warnings: перезапустить редактор перед компиляцией)'),
     name: z.string().max(512).optional(), props: props.optional().describe('Для атрибута со scale: «Сообщение при включении», «Приоритет сообщения при включении» и т.п.'),
     scale: z.string().max(256).optional().describe('Шкала атрибута (HasScale): "DI" → «Шкала DI» из библиотек') }),
-  z.object({ op: z.literal('move'), id: ref, parent: ref }),
-  z.object({ op: z.literal('delete'), id: ref, expected: z.string().optional().describe('Ожидаемое имя') }),
-  z.object({ op: z.literal('bind'), id: ref.describe('Элемент окна (или сразу его параметр)'),
+  z.strictObject({ op: z.literal('move'), id: ref, parent: ref }),
+  z.strictObject({ op: z.literal('delete'), id: ref, expected: z.string().optional().describe('Ожидаемое имя') }),
+  z.strictObject({ op: z.literal('bind'), id: ref.describe('Элемент окна (или сразу его параметр)'),
     param: z.string().max(512).optional().describe('Имя или подпись параметра элемента, например "Нажата"'),
     to: ref.describe('Тег, атрибут или параметр программы'),
     direction: z.enum(['both', 'read', 'write']).optional().describe('read: тег → элемент, write: элемент → тег, both (по умолчанию) — как перетаскивание в редакторе'),
-    converter: converter.optional() }),
-  z.object({ op: z.literal('converter'), id: ref.describe('Привязка (View.Connection), элемент окна с param или атрибут объекта (связь ReadValue с каналом; объект + param — путь атрибута)'), param: z.string().max(512).optional(), converter })
+    converter: sameConverter('Как converter в op converter: {map: {"True": "АВАРИЯ", "False": "НОРМА"}}').optional() }),
+  z.strictObject({ op: z.literal('converter'), id: ref.describe('Привязка (View.Connection), элемент окна с param или атрибут объекта (связь ReadValue с каналом; объект + param — путь атрибута)'), param: z.string().max(512).optional(), converter })
     .describe('Задать или заменить конвертер входящей привязки окна или «Преобразование входящей связи» атрибута объекта (type none — убрать)'),
-  z.object({ op: z.literal('image'), id: ref.describe('Окно'), file: z.string().min(1).max(1024).describe('SVG (планы, фоны), PNG, JPG, BMP, GIF'),
+  z.strictObject({ op: z.literal('image'), id: ref.describe('Окно'), file: z.string().min(1).max(1024).describe('SVG (планы, фоны), PNG, JPG, BMP, GIF'),
     name: z.string().max(512).optional().describe('Имя ресурса в «Медиа» (по умолчанию имя файла); существующий ресурс с этим именем обновляется'),
     place: z.union([bool(), z.object({ x: z.number().optional(), y: z.number().optional(), w: z.number().optional(), h: z.number().optional(), name: z.string().max(512).optional() })]).optional()
       .describe('Разместить «Картинку» с этим ресурсом; по умолчанию x=y=0, размер картинки'),
     library: ref.optional().describe('Другой элемент библиотеки вместо «Примитивы.Картинка»'), props: props.optional(), upsert, preserve })
     .describe('Картинка в «Медиа» окна из файла, тип и размер определяются сами'),
-  z.object({ op: z.literal('clear'), id: ref.describe('Окно или панель'),
+  z.strictObject({ op: z.literal('clear'), id: ref.describe('Окно или панель'),
     parts: z.array(z.enum(['Схема', 'Связи'])).min(1).max(2).optional().describe('По умолчанию обе: все элементы схемы и все привязки'),
     match: z.string().max(512).optional().describe('Маска имени элементов схемы (* и ?), например "tl_*"; привязки, оставшиеся без конца, удаляются'),
     keep: z.array(z.string().max(512)).max(100).optional().describe('Маски имён, которые не удалять (нарисованное или сдвинутое вручную), например ["zone_*"]; их привязки остаются') })
     .describe('Очистить окно: удалить элементы «Схемы» и/или «Связи» одной операцией'),
-  z.object({ op: z.literal('action'), id: ref.describe('Элемент окна (кнопка и т.п.)'), event: z.string().max(128).optional().describe('Событие, по умолчанию Click'),
+  z.strictObject({ op: z.literal('action'), id: ref.describe('Элемент окна (кнопка и т.п.)'), event: z.string().max(128).optional().describe('Событие, по умолчанию Click'),
     kind: z.string().max(128).optional().describe('open — открыть окно (target=окно), impulse — импульс в переменную (target=атрибут, «Длительность» по умолчанию 1s), set — задать параметр (target → «Приемник», значение props {"Значение": v}), close — закрыть окно; или имя из ViewTypes (…Action) с param'),
     target: ref.optional(), param: z.string().max(256).optional().describe('Параметр действия для target, если kind не из списка'),
     props: props.optional().describe('Параметры действия по имени, например {"Длительность": "2s"}') })
     .describe('Действие по событию элемента, как в редакторе событий'),
-  z.object({ op: z.literal('style'), id: ref.describe('Окно или панель'),
+  z.strictObject({ op: z.literal('style'), id: ref.describe('Окно или панель'),
     match: z.union([z.string().max(512), z.object({ name: z.string().max(512).optional(), type: z.string().max(256).optional(),
       of: z.string().max(1024).optional().describe('Подстрока пути окна библиотеки, экземпляр которого элемент') })]).optional()
       .describe('Маска имени ("tl_*") или {name, type, of}; без match — все элементы'),
     props, deep: bool().optional().describe('Включая элементы внутри панелей и групп (по умолчанию да)'),
     strict: bool().optional().describe('true — ошибка, если у элемента нет свойства; по умолчанию такие пропускаются (missing)') })
     .describe('Одни и те же свойства всем подходящим элементам окна'),
-  z.object({ op: z.literal('tab'), id: ref.describe('«Панель вкладок» (элемент окна)'), name: z.string().min(1).max(512),
+  z.strictObject({ op: z.literal('tab'), id: ref.describe('«Панель вкладок» (элемент окна)'), name: z.string().min(1).max(512),
     title: z.string().max(512).optional().describe('«Заголовок вкладки», по умолчанию name'), props: props.optional() })
     .describe('Новая вкладка панели вкладок; элементы в неё — place parent="$n" или "<id окна>/<панель>/<вкладка>"'),
-  z.object({ op: z.literal('pens'), id: ref.describe('Тренд (элемент окна)'),
+  z.strictObject({ op: z.literal('pens'), id: ref.describe('Тренд (элемент окна)'),
     pens: z.array(z.object({ to: ref.describe('Атрибут/тег, который рисует перо'), name: z.string().max(512).optional(),
       color: z.string().max(64).optional().describe('Red, #FF0000'), min: z.number().optional(), max: z.number().optional(),
       label: z.string().max(512).optional().describe('Подпись Y'), unit: z.string().max(64).optional(), width: z.number().optional(),
@@ -191,7 +209,7 @@ const op = z.discriminatedUnion('op', [
       kind: z.string().max(64).optional().describe('Тип графика: Line…'), props: props.optional().describe('Другие поля пера по подписи') })).min(1).max(100),
     replace: bool().optional().describe('Удалить существующие перья') })
     .describe('Перья тренда: элемент массива «Перья» на каждое, «Значение» привязано к to'),
-  z.object({ op: z.literal('filters'), id: ref.describe('Журнал (элемент окна)'),
+  z.strictObject({ op: z.literal('filters'), id: ref.describe('Журнал (элемент окна)'),
     filters: z.array(z.object({ name: z.string().max(512).optional(), enabled: bool().optional(), canDisable: bool().optional().describe('Отключаемый'),
       combine: z.enum(['И', 'Или']).optional().describe('Тип объединения условий'),
       conditions: z.array(z.object({ field: z.string().max(256).describe('Поле сообщения: Активность, Приоритет, Квитировано, Сообщение, Объект…'),
@@ -200,14 +218,22 @@ const op = z.discriminatedUnion('op', [
         type: z.enum(['Сравнение значений', 'Принадлежность типу', 'Отношение к узлу']).optional(), name: z.string().max(512).optional() })).max(50).optional() })).min(1).max(50),
     replace: bool().optional().describe('Удалить существующие фильтры журнала') })
     .describe('Фильтры журнала, как в «Редактировать журнал»'),
-  z.object({ op: z.literal('order'), id: ref.describe('Экземпляр (объект, узел)'), source: ref.describe('Его тип/элемент в библиотеке') })
+  z.strictObject({ op: z.literal('order'), id: ref.describe('Экземпляр (объект, узел)'), source: ref.describe('Его тип/элемент в библиотеке') })
     .describe('Порядок детей экземпляра (на всю глубину) как в библиотечном элементе — лечит «Порядок элементов … не совпадает» в editor_check; instance делает это сам'),
-  z.object({ op: z.literal('link'), source: ref, target: ref, type: z.string().min(1).max(512),
-    converter: converter.optional().describe('Только для ReadValue: «Преобразование входящей связи» атрибута source (инверсия: {map:{"True":"False","False":"True"}})') }),
-  z.object({ op: z.literal('unlink'), source: ref, target: ref, type: z.string().min(1).max(512) }),
+  z.strictObject({ op: z.literal('layer'), id: ref.optional(), ids: z.array(ref).min(1).max(1000).optional(),
+    to: z.enum(['front', 'back']).optional(), above: ref.optional().describe('Сразу над этим элементом'), below: ref.optional().describe('Сразу под этим элементом') })
+    .describe('Порядок слоёв на схеме окна: кто поверх кого (последний в дереве рисуется сверху); одно из to/above/below'),
+  z.strictObject({ op: z.literal('link'), source: ref, target: ref, type: z.string().min(1).max(512),
+    converter: sameConverter('Как в op converter; только для ReadValue: «Преобразование входящей связи» атрибута source (инверсия: {map:{"True":"False","False":"True"}})').optional() }),
+  z.strictObject({ op: z.literal('unlink'), source: ref, target: ref, type: z.string().min(1).max(512) }),
 ]);
 prepareEdit = a => prepareEditOps(a, op);
-tool('editor_edit', 'Изменить проект одной транзакцией (одна запись в истории Undo; при любой ошибке не применяется ничего). Операции: set — свойства (ids — многим сразу); rename; place — вставить элемент из библиотеки в окно/панель; copy — дублировать (props — новые координаты; times+step — ряд копий; links=false / remap — что делать с внешними связями копии); instance — экземпляр типа из библиотеки (как перетаскивание объекта); create — дочерний элемент по типу; copyprops — скопировать сохранённые свойства (например конвертацию привязки) на другие элементы; relink — перенести связи с элементов ветки from на те же относительные пути в ветке to (перепривязка копии объекта/модуля); move; delete (удалить привязку — delete её id из links; перед удалением объекта найдите ссылки на его имя в ST через editor_text); bind — привязать параметр элемента к тегу; link/unlink — произвольная связь; st — записать код ST-программы; bind converter / converter — конвертер связи (текст АВАРИЯ/НОРМА одним элементом); image — картинка из файла в «Медиа» окна (и на схему); clear — очистить окно (элементы и/или привязки, можно по маске); action — действие по событию (Click → открыть окно, импульс, задать параметр); style — свойства элементам окна по маске; tab — вкладка «Панели вкладок»; pens — перья тренда (привязка к атрибутам); filters — фильтры журнала; bind принимает и поле внутри элемента (перо «Значение»); order — порядок детей экземпляра как в библиотеке. Большие пакеты, сгенерированные скриптом, передавайте через opsFile, а не перепечатывайте в ops; «$n» в файле считается от его первой операции. Больше chunk (1000) операций — части отдельными транзакциями подряд, «$n» сквозные, ответ общий (при ошибке сказано, сколько частей применено). Ответ краткий: ops (счётчики), createdCount, created {ключ: id} — ключ «<id окна>/<имя>» для элементов схем (годится как ссылка), иначе полный путь (до 50; quiet=true — без него, createdFile — полный список в файл), bindConverters — сколько bind с конвертером, details (до 10) для st/relink/copyprops/clear/style/converter/image; конвертер проверяется по типу выхода (допустимые значения, цвет) и показывается с ним; verbose=true — полный. dryRun=true — выполнить и проверить без применения. Перед первой записью за сессию создаётся ZIP-копия проекта (backup=false — без неё). На диск — только editor_save.',
+tool('editor_edit', 'Изменить проект одной транзакцией: одна запись Undo, при любой ошибке не применяется ничего. На диск — только editor_save.\n'
+  + 'Ссылка на элемент (id, parent, source, to…): ' + REF_FORMS + '; "$n" — элемент, созданный операцией n этого пакета, "$n.Путь.Внутри" — его дочерний.\n'
+  + 'props: имя — техническое (Designer.Layout.X), короткое (X) или подпись («Текст»); параметр окна с занятым именем (Icon, Value) — "param:Icon".\n'
+  + 'Операции: set (ids — многим), rename, place (окно библиотеки → на схему), copy (times+step — ряд; links=false / remap — внешние связи копии), instance (экземпляр типа библиотеки), create (по типу), copyprops, relink (перенести связи с ветки from на ветку to), move, layer (кто поверх кого), delete (привязку — по её id), bind (параметр элемента ↔ тег), converter, link/unlink, st (код ST), image, clear, action (клик → окно, импульс, значение), style (по маске), tab, pens, filters, order.\n'
+  + 'rename и delete предупреждают (warnings), если имя осталось в коде ST или оборваны связи. Код из st сразу компилируется (и в dryRun): ошибки со строкой — в warnings. Пакеты, сгенерированные скриптом, — через opsFile; больше chunk операций — несколькими транзакциями, «$n» сквозные.\n'
+  + 'Ответ: счётчики, created {ключ: id} (до 50; все — createdFile), details, warnings; verbose — полный; dryRun — проверить без применения. Перед первой записью за сессию делается ZIP-копия (backup=false — без неё).',
   { ...project, description: z.string().max(512).optional(), ops: z.array(op).min(1).max(MAX_OPS).optional(),
     opsFile: z.union([z.string().max(1024), z.array(z.string().max(1024)).min(1).max(100)]).optional()
       .describe('UTF-8 JSON-файл (или список файлов): массив операций или {"ops": [...]}; добавляются после ops по порядку, «$n» в каждом — от первой операции этого файла'),
@@ -242,11 +268,14 @@ tool('editor_preview', 'PNG-схема раскладки окна в файл (
   call('preview'));
 
 tool('editor_text', 'Найти/заменить текст во всех строковых свойствах проекта (подписи элементов окон, имена, описания, начальные значения, код ST). Сначала без apply: count, byProperty, previewHash и rows (по умолчанию 30) с фрагментом вокруг первого совпадения (old/new) и числом совпадений n; при root пути относительно root. Чтобы только сверить число замен, ставьте limit=1. Для записи — тот же запрос с apply=true и previewHash. properties — ограничить точными именами свойств (например Designer.Font.Text), root — веткой.',
-  { ...project, find: z.string().min(1).max(4096), replace: z.string().max(4096), exact: bool().optional(), ignoreCase: bool().optional(),
+  { ...project, find: z.string().min(1).max(4096), replace: z.string().max(4096).optional().describe('Без replace — только поиск'), exact: bool().optional(), ignoreCase: bool().optional(),
     properties: z.array(z.string().max(512)).max(100).optional(), root: ref.optional(), apply: bool().optional(),
     previewHash: z.string().regex(/^[a-f0-9]{64}$/).optional(), ...page,
     backup: bool().optional().describe('false — не делать ZIP-копию перед первой записью (по умолчанию делается раз за сессию; MASTERSCADA_MCP_BACKUP=0 в env сервера — выключить везде)') },
-  call('text'), { readOnly: false, destructive: true });
+  ({ project: p, ...a }) => {
+    if (a.apply && a.replace === undefined) throw Error('apply без replace: укажите строку замены (пустая строка удаляет найденное).');
+    return editorCall('text', a, { project: p });
+  }, { readOnly: false, destructive: true });
 
 tool('editor_undo', 'Отменить (или redo=true — повторить) последние действия в истории редактора, включая сделанные человеком.',
   { ...project, steps: z.number().int().min(1).max(100).optional(), redo: bool().optional() },
@@ -295,7 +324,8 @@ tool('editor_backup', 'ZIP-копия проекта (в %LOCALAPPDATA%\\MasterS
     }
     return (await import('./backup.mjs')).folderBackup(p, file);
   }, { readOnly: false });
-tool('editor_check', 'Проверить проект: CheckProject редактора и связи ReadValue/WriteValue, выходящие из типа библиотеки, и настройки шкалы (текст сообщения), читающие параметр программы в объекте вне типа (обе компилятор отклоняет «Не удалось установить связь»). Ошибки ST и типов данных видны только в «Компилировать и проверить».', { ...project, limit: z.number().int().min(1).max(5000).optional() }, call('check', { timeoutMs: 600000 }));
+tool('editor_check', 'Проверить проект: CheckProject редактора; весь код ST компилятором редактора (программа, строка, сообщение); связи ReadValue/WriteValue, выходящие из типа библиотеки, и настройки шкалы, читающие параметр программы в объекте вне типа (обе компилятор отклоняет «Не удалось установить связь»). root — только код ST внутри элемента (быстро). Типы данных в связях видны только в «Компилировать и проверить».',
+  { ...project, root: ref.optional(), st: bool().optional().describe('false — без компиляции ST'), limit: z.number().int().min(1).max(5000).optional() }, call('check', { timeoutMs: 600000 }));
 tool('editor_open', 'Показать элемент в дереве редактора (чтобы пользователь увидел, о чём речь).', { ...project, id: ref }, call('open'));
 tool('editor_types', 'Типы элементов, свойств или связей установленной версии MasterSCADA.',
   { ...project, kind: z.enum(['item', 'property', 'link']).optional(), query: z.string().max(256).optional(), ...page }, call('types'));
@@ -323,5 +353,17 @@ tool('opc_browse', 'Дочерние узлы OPC UA работающего уз
   { nodeId: nodeId.optional(), ...page }, async a => (await import('./opc.mjs')).browse(a));
 tool('opc_read', 'Прочитать до 100 тегов работающего узла по OPC UA.', { nodeIds: z.array(nodeId).min(1).max(100) },
   async a => (await import('./opc.mjs')).readTags(a));
+
+// The schemas are in the context of every session. Size limits are still enforced here, but a model does not need to read them.
+const NOISE = new Set(['maxLength', 'minLength', 'maxItems', 'minItems', 'exclusiveMinimum', '$schema', 'propertyNames']);
+const slim = (v, names) => Array.isArray(v) ? v.map(x => slim(x))
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v)
+    .filter(([k, x]) => names || !(NOISE.has(k) || (k === 'maximum' || k === 'minimum') && Math.abs(x) > 1e15))
+    .map(([k, x]) => [k, slim(x, k === 'properties')])) : v;
+const listTools = server.server._requestHandlers.get('tools/list');
+server.server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
+  const list = await listTools(request, extra);
+  return { ...list, tools: list.tools.map(t => ({ ...t, inputSchema: slim(t.inputSchema) })) };
+});
 
 await server.connect(new StdioServerTransport());
