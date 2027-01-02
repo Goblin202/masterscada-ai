@@ -29,7 +29,7 @@ const instructions = `MasterSCADA 4D: правка открытого в ред�
 Изменения не пишутся на диск до editor_save; editor_undo отменяет пакет целиком.
 Экономия контекста (каждый ответ остаётся в контексте до конца сессии): запрашивайте минимум — root/query/filter, небольшой limit, props=false, links=false; не читайте окно целиком ради одного элемента (editor_get по id); объединяйте правки в один editor_edit; в editor_script возвращайте только нужные поля/счётчики, не дампы. Ответы длиннее лимита обрезаются. Типы в ответах — без префикса «MasterSCADA.». Не делайте скриншоты редактора — состояние окна даёт editor_window.`;
 
-const SERVER_VERSION = '3.8.1';
+const SERVER_VERSION = '3.8.2';
 const server = new McpServer({ name: 'masterscada-4d', version: SERVER_VERSION }, { instructions });
 
 function tool(name, description, inputSchema, fn, { readOnly = true, destructive = false } = {}) {
@@ -126,7 +126,7 @@ const value_ = z.unknown().refine(isScalar, 'Строка, число, true/fals
 const converter = z.union([z.string().max(65536).describe('Готовый JSON MasterSCADA.Var.Convertation'), z.object({
   type: z.enum(['point', 'linear', 'interval', 'bit', 'none']).optional().describe('point — точечная (таблица, по умолчанию), linear — линейная, interval — интервальная, bit — битовая'),
   map: z.record(z.string(), value_).optional().describe('Точки «из → в»: {"True": "АВАРИЯ", "False": "НОРМА"}'),
-  points: z.array(z.tuple([value_, value_])).max(500).optional().describe('Точки по порядку: [[0, 135], [100, 35]] — для linear/interval'),
+  points: z.array(z.array(value_).length(2)).max(500).optional().describe('Точки по порядку: [[0, 135], [100, 35]] — для linear/interval'),
   default: value_.optional().describe('Значение, если ни одна точка не подошла'), format: z.string().max(256).optional().describe('Формат значения'),
   bit: z.number().int().min(0).max(63).optional() })]).describe('Конвертер связи');
 const sameConverter = text => brief(converter, text);
@@ -366,6 +366,7 @@ tool('opc_browse', 'Дочерние узлы OPC UA работающего уз
 tool('opc_read', 'Прочитать до 100 тегов работающего узла по OPC UA.', { nodeIds: z.array(nodeId).min(1).max(100) },
   async a => (await import('./opc.mjs')).readTags(a));
 
+// Without $schema a client reads them as JSON Schema 2020-12: no z.tuple (its draft-07 form is invalid there and the tool is dropped).
 // The schemas are in the context of every session. Size limits are still enforced here, but a model does not need to read them.
 const NOISE = new Set(['maxLength', 'minLength', 'maxItems', 'minItems', 'exclusiveMinimum', '$schema', 'propertyNames']);
 const slim = (v, names) => Array.isArray(v) ? v.map(x => slim(x))
