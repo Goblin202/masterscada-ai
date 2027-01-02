@@ -6,9 +6,10 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { open, readdir, stat, mkdir } from 'node:fs/promises';
 import { listSessions } from './editor.mjs';
+import { mayWrite } from './files.mjs';
+import { projectsDir } from './launch.mjs';
 
 const run = promisify(execFile);
-export const projectsDir = () => process.env.MS4_PROJECTS_DIR || 'C:\\Users\\Public\\Documents\\MasterSCADA4D1.3\\Projects';
 const backupsDir = () => path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'MasterSCADA-MCP', 'backups');
 const tarExe = () => process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
 const SKIP = 'Cache';
@@ -45,6 +46,7 @@ export async function folderBackup(project, file) {
   const name = path.basename(dir);
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
   const out = path.resolve(file || path.join(backupsDir(), `${stamp}-${name.replace(/[<>:"/\\|?*]/g, '_')}.zip`));
+  await mayWrite(out);
   await mkdir(path.dirname(out), { recursive: true });
   try {
     await run(tarExe(), ['-a', '-c', '-f', out, '--options', 'hdrcharset=UTF-8', '--exclude', `${name}/${SKIP}`, '-C', path.dirname(dir), name], { maxBuffer: 16 << 20, timeout: 1800000 });

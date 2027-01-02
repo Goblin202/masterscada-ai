@@ -18,4 +18,8 @@ test('every tool schema is valid JSON Schema 2020-12', async t => {
     assert.ok(ajv.validateSchema(inputSchema), `${name}: ${ajv.errorsText(ajv.errors)}`);
     assert.equal(inputSchema.type, 'object', name);
   }
+  // Clients approve read-only tools by themselves: whatever writes files or the project must not claim to be one.
+  const writers = tools.filter(x => !x.annotations.readOnlyHint).map(x => x.name);
+  for (const name of ['editor_edit', 'editor_script', 'editor_text', 'editor_save', 'editor_undo', 'editor_project', 'editor_backup', 'editor_export', 'editor_preview', 'editor_audit', 'editor_compile'])
+    assert.ok(writers.includes(name), `${name} пишет на диск или в проект`);
 });

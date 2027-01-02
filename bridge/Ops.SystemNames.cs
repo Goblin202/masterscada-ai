@@ -46,6 +46,6 @@ partial class Ops
         return new { repaired = broken.Count };
     }
 
-    List<string> LostRefNames() => AllItems().Where(LostPrograms).Select(i =>
+    List<string> LostRefNames() => AllItems().Where(i => LostPrograms(i) && i.Childs.Any()).Select(i =>
         $"{i.Id} {PathOf(i)}: внутреннее имя «{i.RefName}» вместо «Programs» — компилятор не видит эту папку, программы ST внутри не компилируются и не исполняются. Исправить: editor_edit op=repair").ToList();
 }

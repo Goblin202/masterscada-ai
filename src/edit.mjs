@@ -4,6 +4,7 @@
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { versionAtLeast } from './editor.mjs';
 
 export const MAX_OPS = 20000;
 export const CHUNK = 1000;
@@ -71,12 +72,6 @@ async function writeCreated(file, created, mode) {
   return Object.keys(all).length;
 }
 
-const versionAtLeast = (v, want) => {
-  const a = String(v ?? '0').split('.').map(Number), b = want.split('.').map(Number);
-  for (let i = 0; i < b.length; i++) if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
-  return true;
-};
-
 // call(args, {timeoutMs}) → bridge "edit" result; session() → the editor session (for its add-in version).
 export async function runEdit(call, session, { quiet, createdFile, createdMode, chunk = CHUNK, ...args }) {
   const ops = args.ops;
@@ -90,6 +85,7 @@ export async function runEdit(call, session, { quiet, createdFile, createdMode, 
     if (!versionAtLeast(s?.addinVersion, '3.1'))
       throw Error(`Пакет из ${ops.length} операций делится на части по ${chunk}, а для этого нужен мост MasterScadaMcp 3.1+ (сейчас ${s?.addinVersion ?? 'неизвестно'}). Установите новую DLL или передайте не больше ${chunk} операций.`);
     const parts = Math.ceil(ops.length / chunk), refs = [];
+    let undoSteps = 0;   // a part that changed nothing leaves no entry in the undo history
     result = { applied: 0, ops: {}, created: {}, details: [], parts, saved: false };
     for (let k = 0; k < parts; k++) {
       const slice = ops.slice(k * chunk, (k + 1) * chunk);
@@ -99,30 +95,32 @@ export async function runEdit(call, session, { quiet, createdFile, createdMode, 
           description: `${args.description ?? 'изменение проекта'} (часть ${k + 1}/${parts})` }, { timeoutMs: timeoutFor(slice.length) });
       } catch (e) {
         if (!k) throw e;
-        throw Error(`${e.message} Применено частей: ${k} из ${parts} (${result.applied} операций). Отменить их: editor_undo steps=${k}.`);
+        throw Error(`${e.message} Применено частей: ${k} из ${parts} (${result.applied} операций). ${undoSteps ? `Отменить их: editor_undo steps=${undoSteps}` : 'Они ничего не изменили, отменять нечего'}.`);
       }
       if (!Array.isArray(r.refs) || r.refs.length !== slice.length) throw Error('Мост не вернул refs: обновите MasterScadaMcp.dll.');
       refs.push(...r.refs);
+      if (r.undo !== false) undoSteps++;
       result.applied += r.applied ?? slice.length;
       for (const [op, n] of Object.entries(r.ops ?? {})) result.ops[op] = (result.ops[op] ?? 0) + n;
       // Keys are unique within a part; a key repeated by a later part gets its id appended, nothing is overwritten.
       for (const [key, id] of Object.entries(r.created ?? {})) if (result.created[key] !== id) result.created[key in result.created ? `${key} #${id}` : key] = id;
-      for (const c of ['bindConverters', 'linkConverters', 'updated', 'kept', 'existingLinks']) result[c] = (result[c] ?? 0) + (r[c] ?? 0) || undefined;
-      // "#k: …" counts from the part's first op.
-      for (const w of r.warnings ?? []) {
-        const text = w.replace(/^#(\d+)/, (_, n) => `#${Number(n) + k * chunk}`);
-        if ((result.warnings ??= []).length < 10 && !result.warnings.includes(text)) result.warnings.push(text);
-      }
+      for (const c of ['bindConverters', 'linkConverters', 'updated', 'kept', 'existingLinks', 'createdNew']) result[c] = (result[c] ?? 0) + (r[c] ?? 0) || undefined;
+      // "#k: …" is already the number in the whole batch: the add-in counts from refsBase. Only details are numbered per part.
+      for (const w of r.warnings ?? []) if ((result.warnings ??= []).length < 10 && !result.warnings.includes(w)) result.warnings.push(w);
       result.detailsTotal = (result.detailsTotal ?? 0) + (r.detailsTotal ?? r.details?.length ?? 0);
       if (r.results) (result.results ??= []).push(...r.results);
       for (const d of r.details ?? []) if (result.details.length < 10) result.details.push({ ...d, k: d.k + k * chunk });
     }
+    result.undoSteps = undoSteps;
     if (!Object.keys(result.created).length) delete result.created;
     if (result.detailsTotal <= result.details.length) delete result.detailsTotal;
     result.details = result.details.length ? result.details : undefined;
   }
   if (result && typeof result === 'object' && !Array.isArray(result)) {
     delete result.refs;
+    if (result.undo !== false) delete result.undo;   // false is worth saying: there is nothing to undo
+    const fresh = result.createdNew;
+    delete result.createdNew;
     const created = result.created;
     const count = created ? Object.keys(created).length : 0;
     delete result.createdTruncated;
@@ -135,7 +133,7 @@ export async function runEdit(call, session, { quiet, createdFile, createdMode, 
     if (quiet) { delete result.details; delete result.detailsTotal; }
     if (count) {
       // upsert: elements that were already there are in the {key: id} map too, but nothing was created for them.
-      result.createdCount = Math.max(0, count - (result.updated ?? 0) - (result.kept ?? 0));
+      result.createdCount = fresh ?? Math.max(0, count - (result.updated ?? 0) - (result.kept ?? 0));
       if (quiet || createdFile) delete result.created;
       else if (count > CREATED_INLINE) {
         result.created = Object.fromEntries(Object.entries(created).slice(0, CREATED_INLINE));

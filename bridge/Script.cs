@@ -56,19 +56,25 @@ public sealed partial class Ops
     {
         if (script.CheckOnly) return new { compiled = true, executed = false };
         if (!script.ReadOnly) { Writable(); if (WantBackup(a)) Backup(); }
-        object? result;
+        JsonElement json;
         using (var transaction = P.ActionManager.CreateTransaction("MCP: C# скрипт"))
         {
             // A lazily loaded project adds items while a script enumerates them.
             if (script.All) AllItems();
             Api.Use(P);
-            try { result = script.Run!.Invoke(null, new object[] { P }); }
+            // The result is serialized before the commit: a lazy one still runs code of the script, and a result that cannot be
+            // sent must fail the script as a whole, not report an error about changes that stayed.
+            try
+            {
+                var result = script.Run!.Invoke(null, new object[] { P });
+                try { json = JsonSerializer.SerializeToElement(result, EditorAddin.Json); }
+                catch (Exception e) when (e is JsonException or NotSupportedException)
+                { throw new McpError($"Результат скрипта нельзя передать ({e.Message.Split('\n')[0].Trim()}). Изменения отменены; верните строки, числа или простые объекты."); }
+            }
             finally { Api.Use(null); }
             // Read-only scripts never commit: anything they changed is rolled back on dispose.
             if (!script.ReadOnly) transaction.Commit();
         }
-        // Round-trip through JSON here so that an unserializable result fails inside the editor, not mid-response.
-        var json = JsonSerializer.SerializeToElement(result, EditorAddin.Json);
         return new { result = json };
     }
 }

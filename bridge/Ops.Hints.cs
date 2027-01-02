@@ -200,7 +200,10 @@ public sealed partial class Ops
     {
         if (code.IndexOf(path, StringComparison.OrdinalIgnoreCase) < 0) return new();
         var clean = StNoise.Replace(code, m => new string(' ', m.Length));
-        return Regex.Matches(clean, @"(?<![\w.])" + Regex.Escape(path) + @"(?!\w)", RegexOptions.IgnoreCase).ToList();
+        var found = Regex.Matches(clean, @"(?<![\w.])" + Regex.Escape(path) + @"(?!\w)", RegexOptions.IgnoreCase).ToList();
+        // CONCAT(IN1:= x), F(Q => y): inside a call the name before := or => is the function's own parameter.
+        return found.Where(m => !(Regex.IsMatch(clean[(m.Index + m.Length)..Math.Min(clean.Length, m.Index + m.Length + 40)], @"^\s*(:=|=>)")
+            && clean.Take(m.Index).Sum(c => c == '(' ? 1 : c == ')' ? -1 : 0) > 0)).ToList();
     }
 
     // Runs at the end of the batch: code fixed by a later op, or a name that exists again, is not a problem.

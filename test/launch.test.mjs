@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 
@@ -28,9 +29,14 @@ test('an unknown project is refused with the list of known ones, before anything
   await assert.rejects(openProject(), /Укажите project/);
 });
 
-test('a project already open is not opened twice', async () => {
+test('a project already open is not opened twice', async t => {
   const token = 'a'.repeat(32), location = path.join(root, 'Projects', 'PV');
-  await writeFile(path.join(root, 'sessions', token + '.json'), JSON.stringify({ protocol: 2, token, pid: process.pid, pipe: `masterscada-mcp2-${process.pid}`, project: 'PV', location }));
+  // A registration counts only while its pipe exists (the file of a crashed editor stays, its pid gets reused).
+  const pipe = `masterscada-mcp2-${process.pid}`, server = net.createServer();
+  t.after(() => server.close());
+  await writeFile(path.join(root, 'sessions', token + '.json'), JSON.stringify({ protocol: 2, token, pid: process.pid, pipe, project: 'PV', location }));
+  if (process.platform === 'win32') await assert.rejects(openProject('pv'), /Не найден .*ms4d\.exe/, 'канала нет — проект не открыт');
+  await new Promise(r => server.listen(process.platform === 'win32' ? '\\\\.\\pipe\\' + pipe : path.join(os.tmpdir(), pipe + '.sock'), r));
   assert.deepEqual(await openProject('pv'), { project: 'PV', location, pid: process.pid, alreadyOpen: true });
   assert.equal((await projects()).projects[0].open, true);
 });

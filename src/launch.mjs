@@ -6,7 +6,7 @@ import { access, readdir, stat } from 'node:fs/promises';
 import { editorCall, listSessions } from './editor.mjs';
 
 const EXE = () => path.join(process.env.MASTERSCADA_BIN || 'C:\\Program Files\\MPSSoft\\MasterSCADA 4D 1.3\\bin', 'ms4d.exe');
-export const projectsDir = () => process.env.MASTERSCADA_PROJECTS ||
+export const projectsDir = () => process.env.MASTERSCADA_PROJECTS || process.env.MS4_PROJECTS_DIR ||
   path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Documents', 'MasterSCADA4D1.3', 'Projects');
 
 const exists = f => access(f).then(() => true, () => false);
@@ -22,7 +22,7 @@ export async function projects() {
     if (!e.isDirectory()) continue;
     const folder = path.join(dir, e.name), db = await stat(database(folder)).catch(() => null);
     if (!db) continue;
-    rows.push({ name: e.name, mb: Math.round(db.size / 1048576), changed: db.mtime.toISOString().slice(0, 16),
+    rows.push({ name: e.name, mb: Math.round(db.size / 1048576), changed: new Date(db.mtime - db.mtime.getTimezoneOffset() * 60000).toISOString().slice(0, 16),
       open: open.some(s => same(s.location, folder)) || undefined });
   }
   const elsewhere = open.filter(s => !same(path.dirname(s.location), dir)).map(s => ({ name: s.project, folder: s.location, open: true }));

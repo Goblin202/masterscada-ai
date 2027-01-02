@@ -178,7 +178,7 @@ public sealed partial class Ops
         // ("Объекты.КНС.Авария#Сообщение при включении" → «Настройки шкалы.Сообщение при включении»).
         int hash = s.LastIndexOf('#');
         if (hash > 0 && hash < s.Length - 1)
-            return ParameterItem(Item(JsonDocument.Parse(JsonSerializer.Serialize(s[..hash])).RootElement, refs), s[(hash + 1)..].Trim());
+            return ParameterItem(editing, Item(JsonDocument.Parse(JsonSerializer.Serialize(s[..hash])).RootElement, refs), s[(hash + 1)..].Trim());
         // "<id окна>/<имя элемента>[/<имя внутри панели>…]" (or "$n/имя"): an element by name, wherever the window lives.
         int slash = s.IndexOf('/');
         if (slash > 0 && (long.TryParse(s[..slash], out _) || (s[0] == '$' && int.TryParse(s[1..slash], out _))))
@@ -312,7 +312,7 @@ public sealed partial class Ops
 
     string Backup(bool force = false)
     {
-        Writable();
+        if (Building) throw new McpError("Идёт компиляция проекта: повторите после неё.");
         if (!force && backup != null) return backup;
         var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MasterSCADA-MCP", "backups");
         Directory.CreateDirectory(folder);
@@ -396,6 +396,7 @@ public sealed partial class Ops
         int depth = Int(a, "depth", 1, 0, 20), limit = Int(a, "limit", 300, 1, 5000), count = 0;
         // Plain text, one line per item: "<indent>id name :Type [children]" — ~4x fewer tokens than nested JSON.
         var sb = new StringBuilder();
+        bool cut = false;
         void Node(ItemInstance i, int d)
         {
             count++;
@@ -403,10 +404,10 @@ public sealed partial class Ops
             sb.Append(' ', d * 2).Append(i.Id).Append(' ').Append(i.DisplayName).Append(" :").Append(Short(i.ItemType.TypeName));
             if (kids.Count > 0) sb.Append(" [").Append(kids.Count).Append(']');
             sb.Append('\n');
-            if (d < depth) foreach (var c in kids) { if (count >= limit) break; Node(c, d + 1); }
+            if (d < depth) foreach (var c in kids) { if (count >= limit) { cut = true; break; } Node(c, d + 1); }
         }
         Node(root, 0);
-        return new { path = root.FullName, truncated = count >= limit, __text = sb.ToString() };
+        return new { path = root.FullName, truncated = cut, __text = sb.ToString() };
     }
 
     // ---------- get (property grid) ----------
@@ -565,6 +566,8 @@ public sealed partial class Ops
             try { return converter.ConvertFromInvariantString(s); }
             catch { return converter.ConvertFromString(null, CultureInfo.CurrentCulture, s); }
         }
+        if (v.ValueKind == JsonValueKind.Number && t.IsPrimitive && t != typeof(double) && t != typeof(float) && v.GetDouble() % 1 != 0)
+            throw new FormatException("нужно целое число");
         if (v.ValueKind == JsonValueKind.Number && (t.IsPrimitive || t == typeof(decimal)))
             return System.Convert.ChangeType(v.GetDouble(), t, CultureInfo.InvariantCulture);
         if (t.IsEnum && v.ValueKind == JsonValueKind.Number) return Enum.ToObject(t, v.GetInt64());
@@ -770,6 +773,13 @@ public sealed partial class Ops
     object Edit(JsonElement a)
     {
         Writable();
+        editing = true;
+        try { return EditBatch(a); }
+        finally { editing = false; }
+    }
+
+    object EditBatch(JsonElement a)
+    {
         if (!Has(a, "ops", out var opsArray) || opsArray.GetArrayLength() == 0) throw new McpError("Пустой список ops.");
         // dryRun: everything is executed and validated, then the transaction is disposed without commit (rolled back).
         bool dry = Bool(a, "dryRun"), verbose = Bool(a, "verbose"), full = Bool(a, "createdFull"), returnRefs = Bool(a, "returnRefs");
@@ -777,7 +787,8 @@ public sealed partial class Ops
         // refsBase: ids created by earlier parts of a batch split by the server, so "$n" stays global across parts.
         var refs = new List<long>();
         if (Has(a, "refsBase", out var rb)) foreach (var x in rb.EnumerateArray()) refs.Add(x.GetInt64());
-        int baseCount = refs.Count;
+        int baseCount = batchBase = refs.Count;
+        var undoBefore = P.ActionManager.NextUndoAction;
         touched.Clear();
         nameUses.Clear();
         stTouched.Clear();
@@ -840,7 +851,9 @@ public sealed partial class Ops
             if (dry) return verbose ? new { dryRun = true, applied = 0, wouldApply = results.Count, results, refs = newRefs, warnings = Warnings() } : Summary(results, opNames, true, full, newRefs);
             try { transaction.Commit(); }
             catch (Exception e) when (e is not McpError) { throw CommitError(e, opNames); }
-            return verbose ? new { applied = results.Count, results, saved = false, refs = newRefs, warnings = Warnings() } : Summary(results, opNames, false, full, newRefs);
+            // A batch that changed nothing leaves no entry in the undo history: undoing it would undo somebody else's work.
+            bool undo = !ReferenceEquals(P.ActionManager.NextUndoAction, undoBefore);
+            return verbose ? new { applied = results.Count, results, saved = false, undo, refs = newRefs, warnings = Warnings() } : Summary(results, opNames, false, full, newRefs, undo);
         }
     }
 
@@ -858,7 +871,7 @@ public sealed partial class Ops
 
     // Which batch op created or changed an item: the commit can still fail (store limits), and its message carries only "Id=…".
     readonly Dictionary<long, int> touched = new();
-    int currentOp;
+    int currentOp, batchBase;   // numbers in messages count through all parts of a batch split by the server
 
     McpError CommitError(Exception e, List<string> opNames)
     {
@@ -870,7 +883,7 @@ public sealed partial class Ops
         for (var x = item; x != null; x = x.Parent)
             if (touched.TryGetValue(x.Id, out var k))
             {
-                int local = k - (opNames.Count > 0 ? currentOp - (opNames.Count - 1) : 0);
+                int local = k - batchBase;
                 string op = local >= 0 && local < opNames.Count ? opNames[local] : "?";
                 return new McpError($"Операция #{k} ({op}), элемент '{x.FullName}'{(x != item ? $" (свойство '{item!.DisplayName}')" : "")}: {message} Пакет не применён.");
             }
@@ -881,18 +894,20 @@ public sealed partial class Ops
     // ("<id окна>/<имя>" for elements on a scheme, full path otherwise), and the result only of ops whose result is
     // itself a summary (st, relink, copyprops, clear, style, converter, image, copy links). bind with a converter is
     // only counted (bindConverters). verbose=true returns every result.
-    object Summary(List<object> results, List<string> opNames, bool dry, bool full, long[]? refs)
+    object Summary(List<object> results, List<string> opNames, bool dry, bool full, long[]? refs, bool? undo = null)
     {
         var created = new Dictionary<string, long>();
         var details = new List<object>();
         int bindConverters = 0, linkConverters = 0, detailsTotal = 0, updated = 0, kept = 0, rebound = 0;
         var warnings = new List<string>(batchWarnings);
+        var fresh = new HashSet<long>();   // really created, as opposed to found by upsert
         void Collect(JsonElement e)
         {
             if (e.ValueKind == JsonValueKind.Array) { foreach (var x in e.EnumerateArray()) Collect(x); return; }
             if (e.ValueKind != JsonValueKind.Object) return;
             if (e.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && e.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
             {
+                if (!e.TryGetProperty("updated", out _) && !e.TryGetProperty("kept", out _)) fresh.Add(id.GetInt64());
                 var item = P.ItemById(id.GetInt64(), RequestMode.WaitRequest, false);
                 var key = item != null ? ElementKey(item) : n.GetString()!;
                 if (created.TryGetValue(key, out var was) && was == id.GetInt64()) return; // the same element again (upsert)
@@ -913,7 +928,7 @@ public sealed partial class Ops
                 if (e.TryGetProperty("updated", out _)) updated++;
                 if (e.TryGetProperty("kept", out _)) kept++;
                 if (e.TryGetProperty("existed", out _)) rebound++;
-                if (e.TryGetProperty("warning", out var w) && w.ValueKind == JsonValueKind.String) warnings.Add($"#{k}: {w.GetString()}");
+                if (e.TryGetProperty("warning", out var w) && w.ValueKind == JsonValueKind.String) warnings.Add($"#{batchBase + k}: {w.GetString()}");
             }
             if (op is "st" or "relink" or "copyprops" or "clear" or "style" or "converter" or "image" or "pens" or "filters" or "repair"
                 || (op == "copy" && e.ValueKind == JsonValueKind.Object && e.TryGetProperty("links", out _)))
@@ -930,6 +945,7 @@ public sealed partial class Ops
             bindConverters = bindConverters > 0 ? bindConverters : (int?)null, linkConverters = linkConverters > 0 ? linkConverters : (int?)null,
             updated = updated > 0 ? updated : (int?)null, kept = kept > 0 ? kept : (int?)null, existingLinks = rebound > 0 ? rebound : (int?)null,
             created = created.Count > 0 ? (full ? created : created.Take(300).ToDictionary(x => x.Key, x => x.Value)) : null,
+            createdNew = created.Count > 0 ? fresh.Count : (int?)null, undo,
             createdTruncated = !full && created.Count > 300 ? created.Count : (int?)null,
             refs,
             details = details.Count > 0 ? details.ToArray() : null,
@@ -1165,7 +1181,7 @@ public sealed partial class Ops
                 // An element, its parameter, or a field inside it (a trend pen's «Значение»): something under a window's scheme.
                 if (!target.ItemType.TypeName.StartsWith("MasterSCADA.View.", StringComparison.Ordinal) && !InsideViewElement(target))
                     throw new McpError($"bind — привязка элемента окна. '{target.FullName}' — не элемент окна: используйте link type=ReadValue source=\"<атрибут>#<параметр>\" target=<источник> (например #Сообщение при включении ← выход программы).");
-                var parameter = Str(a, "param") is { } param ? ParameterItem(target, param) : target;
+                var parameter = Str(a, "param") is { } param ? ParameterItem(true, target, param) : target;
                 string direction = Str(a, "direction") ?? "both";
                 if (direction is not ("both" or "read" or "write")) throw new McpError("direction: both | read | write");
                 var before = ConnectionIds(parameter);
@@ -1218,14 +1234,18 @@ public sealed partial class Ops
         }
     }
 
-    // Element parameter by name or label; "optimized" parameters live as element properties and are materialized here.
-    static ItemInstance ParameterItem(ItemInstance element, string name)
+    // Set while Edit runs: only then a reference "…#параметр" may create the parameter it names.
+    bool editing;
+
+    // Element parameter by name or label; "optimized" parameters live as element properties and are materialized here (create).
+    static ItemInstance ParameterItem(bool create, ItemInstance element, string name)
     {
         var (list, _) = Grid(element);
         var d = FindDescriptor(list, name);
         while (d is InSAT.Library.Property.Root.WrappedPropertyDescriptor w) d = w.PropDesc;
         if (d is InSAT.Framework.Core.Services.Item.PropertiesSet.ConditionalDescriptor cd)
-            return cd.GetOrCreateLocalItem() ?? throw new McpError($"Не удалось создать параметр '{name}' у '{element.FullName}'.");
+            return create ? cd.GetOrCreateLocalItem() ?? throw new McpError($"Не удалось создать параметр '{name}' у '{element.FullName}'.")
+                : cd.GetLocalItem() ?? throw new McpError($"Параметр '{name}' у '{element.FullName}' не задан (значение по умолчанию), отдельного элемента у него нет. Значение покажет editor_get самого элемента; создаст параметр ссылка \"…#{name}\" в editor_edit.");
         var node = element.Childs.FirstOrDefault(c => c.ItemType.TypeName.EndsWith("Parameters"));
         var existing = node?.Childs.FirstOrDefault(c => string.Equals(c.DisplayName, name, StringComparison.OrdinalIgnoreCase) || c.RefName == name);
         return existing ?? throw new McpError($"У '{element.FullName}' нет параметра '{name}'.{PropertyHint(element, name)}{(node?.Childs.Any() == true ? $" Свои параметры: {string.Join(", ", node.OrderedChilds.Take(15).Select(c => c.DisplayName))}." : "")} Все — в editor_get.");
@@ -1271,6 +1291,8 @@ public sealed partial class Ops
         if (apply && search) throw new McpError("apply без replace.");
         var cmp = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var filter = Strs(a, "properties").ToHashSet();
+        if (!search && filter.FirstOrDefault(x => x is "RefName" or "MasterSCADA.Program.AlgoritmST" or "MasterSCADA.Program.HeaderST") is { } service)
+            throw new McpError($"Свойство '{service}' служебное, замена в нём ломает проект. Имена меняйте через DisplayName (или op rename), код — через Designer.Font.Text.");
         var root = Has(a, "root", out var r) ? Item(r) : null;
         var changes = new List<TextChange>();
         foreach (var i in AllItems().OrderBy(i => i.Id))
@@ -1282,7 +1304,8 @@ public sealed partial class Ops
                 if (p.Value is not string text || p.PropertyType.ReadOnly) continue;
                 if (filter.Count > 0 && !filter.Contains(p.PropertyType.TypeName)) continue;
                 // A plain search skips the editor's own copies of the name and the code.
-                if (search && filter.Count == 0 && p.PropertyType.TypeName is "RefName" or "MasterSCADA.Program.AlgoritmST" or "MasterSCADA.Program.HeaderST") continue;
+                // A replace must not touch them: RefName pairs an instance with its library type, AlgoritmST is not rolled back.
+                if (p.PropertyType.TypeName is "RefName" or "MasterSCADA.Program.AlgoritmST" or "MasterSCADA.Program.HeaderST" && !(search && filter.Count > 0)) continue;
                 // ST code is stored with \r\n; a multi-line find/replace typed with \n must still match it.
                 bool crlf = text.Contains("\r\n");
                 string f = crlf ? Api.Crlf(find) : find, rep = crlf ? Api.Crlf(replacement) : replacement;
@@ -1379,7 +1402,7 @@ public sealed partial class Ops
         return new { opened = i.FullName };
     }
 
-    object Save()
+    internal object Save()
     {
         Writable();
         P.StoreProjectService.SaveProject();

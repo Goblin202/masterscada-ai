@@ -144,7 +144,7 @@ tool_timeout_sec = 120
 |---|---|
 | `MASTERSCADA_MCP_BACKUP` | `0` — не делать копию перед первой записью |
 | `MS4_MCP_MAX_CHARS` | предел длины ответа в символах, по умолчанию 16000 |
-| `MS4_PROJECTS_DIR` | папка проектов, по умолчанию `C:\Users\Public\Documents\MasterSCADA4D1.3\Projects` |
+| `MASTERSCADA_PROJECTS` (или `MS4_PROJECTS_DIR`) | папка проектов, по умолчанию `C:\Users\Public\Documents\MasterSCADA4D1.3\Projects` |
 | `MS4_PROJECT_CACHE` | папка снимков сборок для `project_list` и `project_elements` |
 | `MS4_EXCHANGE` | папка CSV для `project_table_*`, по умолчанию `exchange` |
 | `MS4_ENDPOINT` | адрес узла для `opc_*`: `opc.tcp://имя:порт` |

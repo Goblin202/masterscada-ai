@@ -15,7 +15,8 @@ partial class Ops
 {
     sealed class ProjectBuild { public Stopwatch Time = Stopwatch.StartNew(); public Task<bool>? Task; }
     static volatile ProjectBuild? build;
-    static bool Building => build?.Task is { IsCompleted: false };
+    // A build that never ends (seen never, but it would lock every edit until the editor restarts) stops counting after half an hour.
+    internal static bool Building => build is { Task.IsCompleted: false } b && b.Time.Elapsed < TimeSpan.FromMinutes(30);
 
     object CompileProject(JsonElement a)
     {
@@ -43,6 +44,8 @@ partial class Ops
         var all = ((IEnumerable)type.GetProperty("Errors")!.GetValue(service)!).Cast<SystemMessage>().ToList();
         var errors = all.Where(e => e.Type.ToString() == "Error").Select(BuildMessage).Distinct().ToList();
         var warnings = all.Where(e => e.Type.ToString() != "Error").Select(BuildMessage).Distinct().ToList();
+        // The compiler says nothing about programs it does not see.
+        errors.AddRange(LostRefNames());
         int limit = Int(a, "limit", 5, 1, 5000);
         return new { ok = b.Task.Result && errors.Count == 0, ms = b.Time.ElapsedMilliseconds, count = errors.Count, errors = Grouped(errors, limit),
             warningCount = warnings.Count > 0 ? warnings.Count : (int?)null, warnings = warnings.Count > 0 ? Grouped(warnings, limit) : null };

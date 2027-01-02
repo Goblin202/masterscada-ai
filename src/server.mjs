@@ -5,6 +5,7 @@ import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { MAX_OPS, prepareEdit as prepareEditOps, runEdit } from './edit.mjs';
 import { editorCall, editorSession, editorSessions } from './editor.mjs';
+import { mayWrite } from './files.mjs';
 import { formatResult } from './format.mjs';
 import { closeProject, openProject, projects } from './launch.mjs';
 import { CHECKS, index as auditIndex, projectStats, readDump, runAudit, windowStats } from './audit.mjs';
@@ -29,7 +30,7 @@ const instructions = `MasterSCADA 4D: правка открытого в ред�
 Изменения не пишутся на диск до editor_save; editor_undo отменяет пакет целиком.
 Экономия контекста (каждый ответ остаётся в контексте до конца сессии): запрашивайте минимум — root/query/filter, небольшой limit, props=false, links=false; не читайте окно целиком ради одного элемента (editor_get по id); объединяйте правки в один editor_edit; в editor_script возвращайте только нужные поля/счётчики, не дампы. Ответы длиннее лимита обрезаются. Типы в ответах — без префикса «MasterSCADA.». Не делайте скриншоты редактора — состояние окна даёт editor_window.`;
 
-const SERVER_VERSION = '3.8.2';
+const SERVER_VERSION = '3.9.0';
 const server = new McpServer({ name: 'masterscada-4d', version: SERVER_VERSION }, { instructions });
 
 function tool(name, description, inputSchema, fn, { readOnly = true, destructive = false } = {}) {
@@ -59,9 +60,10 @@ const call = (method, opts) => ({ project: p, ...args }) => editorCall(method, a
 // Set below, after the op schema: merges opsFile into ops and inlines st file contents.
 let prepareEdit;
 
-tool('editor_status', 'Открытый в редакторе проект: имя, путь, число элементов, только чтение, есть ли что отменить. bridge — версия моста, ops — операции editor_edit, которые он умеет (opsNotInServer/opsNotInBridge — расхождение с этим сервером). Также список всех редакторов. Редактор не запущен — code EDITOR_NOT_RUNNING без ошибки.',
+tool('editor_status', 'Открытый в редакторе проект: имя, путь, число элементов, только чтение, есть ли что отменить. bridge — версия моста (opsNotInServer/opsNotInBridge — операции, которых не знает сервер или мост). Открыто несколько редакторов — их список. Редактор не запущен — code EDITOR_NOT_RUNNING без ошибки.',
   project, async ({ project: p }) => {
-    const editors = await editorSessions();
+    const sessions = await editorSessions();
+    const editors = sessions.length > 1 ? sessions : undefined;   // one editor is described by current
     try {
       const current = await editorCall('status', {}, { project: p });
       // The DLL and this server are installed separately: say which editor_edit ops one has and the other lacks.
@@ -71,10 +73,11 @@ tool('editor_status', 'Открытый в редакторе проект: им
         if (notInServer.length) current.opsNotInServer = `${notInServer.join(', ')} — есть в мосте, схема этого сервера их не знает: перезапустить MCP-сервер`;
         if (notInBridge.length) current.opsNotInBridge = `${notInBridge.join(', ')} — нет в установленном мосте: поставить новую DLL`;
         current.server = SERVER_VERSION;
+        delete current.ops;
       }
       return { editors, current };
     }
-    catch (e) { if (!e.code) throw e; return { editors, current: null, code: e.code }; }
+    catch (e) { if (!e.code) throw e; return { editors: sessions, current: null, code: e.code }; }
   });
 
 tool('editor_project', 'Проекты на этом ПК: list — список папки Projects (размер, дата, открыт ли), open — открыть проект в новом окне редактора (запускает редактор сам, мышь не нужна; уже открытый не дублирует), close — закрыть окно с проектом. Есть несохранённые изменения — close требует save=true или discard=true.',
@@ -246,7 +249,7 @@ tool('editor_edit', 'Изменить проект одной транзакци
     quiet: bool().optional().describe('Только счётчики: без created и details (ошибки приходят всегда)'),
     createdFile: z.string().max(1024).optional().describe('Записать полный {имя: id} созданных в этот JSON-файл, в ответе только путь и число'),
     chunk: z.number().int().min(50).max(5000).optional().describe('Размер части для больших пакетов (по умолчанию 1000)'),
-    backup: bool().optional().describe('false — не делать ZIP-копию перед первой записью (по умолчанию делается раз за сессию; MASTERSCADA_MCP_BACKUP=0 в env сервера — выключить везде)'),
+    backup: bool().optional().describe('false — без ZIP-копии перед первой записью'),
     dryRun: bool().optional().describe('Выполнить, показать результаты и откатить'),
     verbose: bool().optional().describe('Полный результат каждой операции') },
   async ({ project: p, ...a }) => runEdit((args, opts) => editorCall('edit', args, { project: p, ...opts }), () => editorSession(p), await prepareEdit(a)),
@@ -261,19 +264,21 @@ tool('editor_export', 'Выгрузить поддерево в файл: TSV/JS
     relative: bool().optional().describe('Пути относительно root'),
     mode: z.enum(['rows', 'jsonl', 'st']).optional().describe('rows — TSV/JSON по расширению; jsonl (и по расширению .jsonl) — строка на элемент: id, path, type, p (сохранённые свойства), l («Тип|Forward|id|путь»), для анализа больших проектов; st — весь код ST поддерева в один текстовый файл с заголовком пути перед каждым блоком'),
     links: bool().optional().describe('jsonl: false — без связей'),
-    dedupe: bool().optional().describe('st: одинаковые тексты один раз со списком всех путей (по умолчанию да)') },
-  call('export', { timeoutMs: 600000 }));
+    dedupe: bool().optional().describe('st: одинаковые тексты один раз со списком всех путей (по умолчанию да)'),
+    overwrite: bool().optional().describe('true — заменить существующий файл') },
+  async ({ overwrite, ...a }) => { await mayWrite(a.file, overwrite); return call('export', { timeoutMs: 600000 })(a); }, { readOnly: false });
 
 tool('editor_preview', 'PNG-схема раскладки окна в файл (прямоугольники элементов с именами и заливкой, панели вложенно) — проверить расположение без скриншотов редактора. В ответе путь, размер, число наложений соседних элементов и элементы за границей окна. Это не отрисовка исполнительной системы.',
   { ...project, id: ref.describe('Окно или панель'), file: z.string().max(1024).optional().describe('По умолчанию %LOCALAPPDATA%\\MasterSCADA-MCP\\previews'),
-    scale: z.number().min(0.1).max(4).optional(), labels: bool().optional(), depth: z.number().int().min(0).max(10).optional().describe('Глубина вложенных панелей (по умолчанию 3)') },
-  call('preview'));
+    scale: z.number().min(0.1).max(4).optional(), labels: bool().optional(), depth: z.number().int().min(0).max(10).optional().describe('Глубина вложенных панелей (по умолчанию 3)'),
+    overwrite: bool().optional().describe('true — заменить существующий файл') },
+  async ({ overwrite, ...a }) => { if (a.file) await mayWrite(a.file, overwrite); return call('preview')(a); }, { readOnly: false });
 
 tool('editor_text', 'Найти/заменить текст во всех строковых свойствах проекта (подписи элементов окон, имена, описания, начальные значения, код ST). Сначала без apply: count, byProperty, previewHash и rows (по умолчанию 30) с фрагментом вокруг первого совпадения (old/new) и числом совпадений n; при root пути относительно root. Чтобы только сверить число замен, ставьте limit=1. Для записи — тот же запрос с apply=true и previewHash. properties — ограничить точными именами свойств (например Designer.Font.Text), root — веткой.',
   { ...project, find: z.string().min(1).max(4096), replace: z.string().max(4096).optional().describe('Без replace — только поиск'), exact: bool().optional(), ignoreCase: bool().optional(),
     properties: z.array(z.string().max(512)).max(100).optional(), root: ref.optional(), apply: bool().optional(),
     previewHash: z.string().regex(/^[a-f0-9]{64}$/).optional(), ...page,
-    backup: bool().optional().describe('false — не делать ZIP-копию перед первой записью (по умолчанию делается раз за сессию; MASTERSCADA_MCP_BACKUP=0 в env сервера — выключить везде)') },
+    backup: bool().optional().describe('false — без ZIP-копии перед первой записью') },
   ({ project: p, ...a }) => {
     if (a.apply && a.replace === undefined) throw Error('apply без replace: укажите строку замены (пустая строка удаляет найденное).');
     return editorCall('text', a, { project: p });
@@ -293,8 +298,9 @@ tool('editor_audit', 'Аудит проекта только чтением: в�
     dump: z.array(z.string().max(1024)).max(20).optional().describe('Готовые JSONL-выгрузки (editor_export mode=jsonl) вместо новой выгрузки; редактор не нужен'),
     file: z.string().max(1024).optional().describe('Отчёт (по умолчанию %LOCALAPPDATA%\\MasterSCADA-MCP\\audit\\<проект>.txt)'),
     limit: z.number().int().min(0).max(200).optional().describe('Строк каждой проверки в ответе (по умолчанию 5)'),
-    stats: bool().optional().describe('Добавить статистику окон и проекта') },
-  async ({ project: p, checks, priorities, standardLibs, roots, dump, file, limit = 5, stats }) => {
+    stats: bool().optional().describe('Добавить статистику окон и проекта'), overwrite: bool().optional().describe('true — заменить существующий файл') },
+  async ({ project: p, checks, priorities, standardLibs, roots, dump, file, limit = 5, stats, overwrite }) => {
+    if (file) await mayWrite(file, overwrite);
     const dir = path.join(process.env.LOCALAPPDATA ?? os.tmpdir(), 'MasterSCADA-MCP', 'audit');
     await mkdir(dir, { recursive: true });
     let files = dump, name = 'dump', exported;
@@ -315,7 +321,7 @@ tool('editor_audit', 'Аудит проекта только чтением: в�
     const out = { report: path.resolve(report), items: result.items, exported, dumps: files, summary: result.summary, samples: result.samples };
     if (stats) { const ctx = auditIndex(items); out.stats = { project: projectStats(ctx), windows: windowStats(ctx) }; }
     return out;
-  });
+  }, { readOnly: false });
 
 tool('editor_backup', 'ZIP-копия проекта (в %LOCALAPPDATA%\\MasterSCADA-MCP\\backups). Редактор открыт — его экспортом; закрыт — архив папки проекта без Cache (project — имя проекта из Projects или путь к папке; базы .fdb не должны быть заняты).',
   { ...project, file: z.string().max(1024).optional().describe('Путь к zip (только при закрытом редакторе)'), offline: bool().optional().describe('true — сразу архив папки, не обращаясь к редактору (проект должен быть закрыт)') },
@@ -337,13 +343,13 @@ tool('editor_compile', '«Компилировать и проверить» р�
       state = await editorCall('compile', { limit }, { project: p, timeoutMs: 120000 });
     }
     return state;
-  });
+  }, { readOnly: false });
 tool('editor_open', 'Показать элемент в дереве редактора (чтобы пользователь увидел, о чём речь).', { ...project, id: ref }, call('open'));
 tool('editor_types', 'Типы элементов, свойств или связей установленной версии MasterSCADA.',
   { ...project, kind: z.enum(['item', 'property', 'link']).optional(), query: z.string().max(256).optional(), ...page }, call('types'));
 tool('editor_script', 'C# с полным доступом к API в процессе редактора — для того, чего нет в других инструментах. code — тело метода object Run(ProjectInstance Project), обязательно return; результат сериализуется в JSON — возвращайте компактно (строки "id путь", счётчики), без полных дампов свойств. Готовые хелперы (не ищите API рефлексией): Item(id) / Item("путь") → ItemInstance; it.DisplayName, it.FullName, it.Id, it.Kids() (дочерние), it.Get("Тех.Имя"), it.Set("Тех.Имя", v), it.Kid("имя"), it.At("ВУ.Пуск"), it.All() (все потомки), it.Props("фильтр") (панель свойств строками), it.SetProp("Подпись", v); ReadText(файл) — UTF-8 с \\r\\n. Переменные объявляйте как ItemInstance, не dynamic: на dynamic методы-расширения (Kids и др.) не вызываются. Код ST пишите операцией editor_edit op=st, не скриптом; свойство MasterSCADA.Program.AlgoritmST не записывайте (служебное, транзакцией не откатывается). Выполняется в транзакции (отменяется editor_undo). Полное доверие: побочные эффекты вне модели проекта не откатываются. Не для команд оборудованию.',
   { ...project, code: z.string().min(1).max(262144), checkOnly: bool().optional().describe('true — только компиляция'),
-    backup: bool().optional().describe('false — не делать ZIP-копию перед первой записью (по умолчанию делается раз за сессию; MASTERSCADA_MCP_BACKUP=0 в env сервера — выключить везде)'),
+    backup: bool().optional().describe('false — без ZIP-копии перед первой записью'),
     readOnly: bool().optional().describe('true — для чтения/анализа: без резервной копии, любые изменения автоматически откатываются') },
   call('script'), { readOnly: false, destructive: true });
 

@@ -52,7 +52,7 @@ public sealed partial class Ops
     {
         var trend = Item(a, "id", refs);
         if (!Has(a, "pens", out var list) || list.ValueKind != JsonValueKind.Array || list.GetArrayLength() == 0) throw new McpError("Не задан pens: [{to, …}].");
-        var node = ParameterItem(trend, "Перья");
+        var node = ParameterItem(true, trend, "Перья");
         int removed = 0, skipped = 0;
         if (Bool(a, "replace"))
             foreach (var old in node.OrderedChilds.Where(c => c.ItemType.TypeName == ArrayFieldType).ToList()) Remove(old, ref removed, ref skipped);

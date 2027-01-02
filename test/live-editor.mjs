@@ -151,6 +151,19 @@ try {
 
   await call('editor_undo', { steps: undo }); undo = 0;
   assert.equal((await call('editor_find', { root: win.id, query: 'LIVE_CHECK' })).total, 0);
+
+  // 3.9: reading leaves no trace, a failed script leaves no changes, a batch without effect leaves no undo entry.
+  await assert.rejects(call('editor_get', { id: `${win.id}/${before.elements[0].name}#Нет такого параметра` }), /нет параметра/);
+  await assert.rejects(call('editor_script', { code: `Item(${win.id}).Set("Comment", "LIVE_CHECK"); var d = new Dictionary<string, object>(); d["a"] = d; return d;` }), /нельзя передать/);
+  const comment = (await call('editor_script', { readOnly: true, code: `return Item(${win.id}).Get("Comment") as string ?? "";` })).result;
+  assert.ok(!comment.includes('LIVE_CHECK'), 'правка упавшего скрипта осталась');
+  const mark = { ops: [{ op: 'set', id: win.id, props: { Comment: 'LIVE_CHECK' } }] };
+  assert.equal((await call('editor_edit', mark)).undo, undefined);
+  assert.equal((await call('editor_edit', mark)).undo, false, 'правка без изменений не должна обещать запись Undo');
+  await call('editor_undo', {});
+  await assert.rejects(call('editor_text', { find: 'x', replace: 'y', properties: ['RefName'] }), /служебное/);
+  const swap = await call('editor_text', { find: 'а', replace: 'б', root: 'Объекты', limit: 1 });
+  assert.ok(!Object.keys(swap.byProperty).some(k => /RefName|AlgoritmST|HeaderST/.test(k)), 'замена затронула бы служебные имена');
   assert.equal((await call('editor_window', { id: win.id, props: false, links: false, limit: 1 })).total, before.total);
   // 3.3+: a name taken in the parent is an error (dry run, nothing to undo).
   await assert.rejects(call('editor_edit', { dryRun: true, ops: [

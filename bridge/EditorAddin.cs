@@ -16,8 +16,7 @@ namespace MasterScadaMcp;
 public sealed class EditorAddin : IMS4DAddin
 {
     public const int Protocol = 2;
-    const int Listeners = 4;
-    const int MaxRequest = 8 * 1024 * 1024, MaxResponse = 32 * 1024 * 1024;
+    const int MaxRequest = 32 * 1024 * 1024, MaxResponse = 32 * 1024 * 1024;
 
     internal static readonly JsonSerializerOptions Json = new()
     {
@@ -41,8 +40,8 @@ public sealed class EditorAddin : IMS4DAddin
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MasterSCADA-MCP", "sessions");
         Directory.CreateDirectory(folder);
         registration = Path.Combine(folder, token + ".json");
+        _ = Task.Run(AcceptLoop);
         Publish();
-        for (int i = 0; i < Listeners; i++) _ = Task.Run(AcceptLoop);
         // Roslyn needs ~300 metadata references; load them once, off the UI thread.
         _ = Task.Run(Ops.WarmUpScripting);
     }
@@ -87,10 +86,18 @@ public sealed class EditorAddin : IMS4DAddin
             try
             {
                 // CurrentUserOnly: the OS rejects other Windows users before any byte is read.
-                using var server = new NamedPipeServerStream(pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                var server = new NamedPipeServerStream(pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-                await server.WaitForConnectionAsync(stop.Token);
-                await Serve(server);
+                try { await server.WaitForConnectionAsync(stop.Token); }
+                catch { server.Dispose(); throw; }
+                // Every session keeps its connection open, so the next client needs a listener of its own at once.
+                _ = Task.Run(async () =>
+                {
+                    using (server)
+                        try { await Serve(server); }
+                        catch (OperationCanceledException) { }
+                        catch (Exception e) { Trace.WriteLine("MasterScadaMcp: " + e.Message); }
+                });
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             catch (Exception e) { Trace.WriteLine("MasterScadaMcp: " + e); await Task.Delay(200); }
@@ -102,6 +109,7 @@ public sealed class EditorAddin : IMS4DAddin
     {
         var buffer = new byte[65536];
         var line = new MemoryStream();
+        bool tooLong = false;
         while (!stop.IsCancellationRequested && stream.IsConnected)
         {
             int n = await stream.ReadAsync(buffer.AsMemory(), stop.Token);
@@ -110,17 +118,35 @@ public sealed class EditorAddin : IMS4DAddin
             for (int i = 0; i < n; i++)
             {
                 if (buffer[i] != (byte)'\n') continue;
-                line.Write(buffer, start, i - start);
+                if (!tooLong) line.Write(buffer, start, i - start);
                 start = i + 1;
+                if (tooLong)
+                {
+                    tooLong = false;
+                    await stream.WriteAsync(TooLong(line.ToArray()).AsMemory(), stop.Token);
+                    line = new MemoryStream();
+                    continue;
+                }
                 var request = line.ToArray();
                 line.SetLength(0);
                 if (request.Length == 0) continue;
                 var response = await Handle(request);
                 await stream.WriteAsync(response.AsMemory(), stop.Token);
             }
+            if (tooLong) continue;
             line.Write(buffer, start, n - start);
-            if (line.Length > MaxRequest) throw new IOException("Request exceeds limit");
+            if (line.Length <= MaxRequest) continue;
+            // The rest of the line is skipped and answered with an error; only its beginning, with the id, is kept.
+            tooLong = true;
+            line.SetLength(200);
         }
+    }
+
+    static byte[] TooLong(byte[] head)
+    {
+        var id = System.Text.RegularExpressions.Regex.Match(Encoding.UTF8.GetString(head), "\"id\"\\s*:\\s*(\\d+)");
+        return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { id = id.Success ? long.Parse(id.Groups[1].Value) : 0, ok = false,
+            error = $"Запрос больше {MaxRequest >> 20} МБ. Разделите пакет." }, Json) + "\n");
     }
 
     async Task<byte[]> Handle(byte[] raw)
@@ -164,22 +190,23 @@ public sealed class EditorAddin : IMS4DAddin
         if (p == null || o == null || p.Disposing) throw new McpError("В редакторе не открыт проект.", "no-project");
         if (projectId != null && projectId != p.ProjectId)
             throw new McpError($"В редакторе открыт другой проект: {p.Name}.", "project-changed");
-        if (method == "close") return Close(p, args);
+        if (method == "close") return Close(p, o, args);
         o.PreloadInBackground();
         return o.Execute(method, args, prepared);
     }
 
     // Closes the editor window the way its own «Закрыть» does, minus the question: what to do with unsaved changes is said
     // by the caller. The window closes after the response has been sent.
-    object Close(ProjectInstance p, JsonElement args)
+    object Close(ProjectInstance p, Ops o, JsonElement args)
     {
+        if (Ops.Building) throw new McpError("Идёт компиляция проекта: закройте его после неё.");
         bool Flag(string k) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.True;
         bool save = Flag("save"), discard = Flag("discard");
         var store = p.StoreProjectService;
         p.FireSaveCheckpoint();
         bool changed = store.ProjectChangedSinceSave;
         if (changed && !save && !discard) throw new McpError($"В проекте '{p.Name}' есть несохранённые изменения. Укажите save=true или discard=true.", "unsaved");
-        if (changed && save) store.SaveProject();
+        if (changed && save) o.Save();
         else if (changed) store.UndoChangesSinceSave();
         var window = System.Windows.Application.Current?.MainWindow ?? throw new McpError("Не найдено окно редактора.");
         // After UndoChangesSinceSave the project still counts as changed, and the window would ask anyway. The project is

@@ -143,8 +143,24 @@ test('notes ("_comment") in opsFile are ignored', async () => {
 
 test('warnings and counters of all parts reach the answer, numbered through the whole batch', async () => {
   const ops = Array.from({ length: 5 }, (_, i) => ({ op: 'set', id: i + 1 }));
-  const bridge = async a => ({ applied: a.ops.length, ops: { set: a.ops.length }, refs: a.ops.map(o => o.id), updated: 1, warnings: ['#1: осталось в ST'] });
+  const bridge = async a => ({ applied: a.ops.length, ops: { set: a.ops.length }, refs: a.ops.map(o => o.id), updated: 1, warnings: [`#${(a.refsBase?.length ?? 0) + 1}: осталось в ST`] });
   const r = await runEdit(bridge, async () => ({ addinVersion: '9.0' }), { ops, chunk: 2 });
   assert.equal(r.updated, 3);
   assert.deepEqual(r.warnings, ['#1: осталось в ST', '#3: осталось в ST', '#5: осталось в ST']);
+});
+
+test('the advice to undo counts only the parts that changed something', async () => {
+  const ops = Array.from({ length: 6 }, (_, i) => ({ op: 'set', id: i + 1 }));
+  const bridge = undo => { let n = 0; return async a => { if (n === 2) throw Error('Операция #4 (set): сбой.'); return { applied: 2, ops: {}, refs: a.ops.map(o => o.id), undo: undo[n++] }; }; };
+  const session = async () => ({ addinVersion: '9.0' });
+  await assert.rejects(runEdit(bridge([true, false]), session, { ops, chunk: 2 }), /Применено частей: 2 из 3.*editor_undo steps=1\./);
+  await assert.rejects(runEdit(bridge([false, false]), session, { ops, chunk: 2 }), /отменять нечего/);
+  const r = await runEdit(async a => ({ applied: 2, ops: {}, refs: a.ops.map(o => o.id), undo: a.ops[0].id !== 3 }), session, { ops, chunk: 2 });
+  assert.equal(r.undoSteps, 2);
+});
+
+test('an element created and then updated by upsert in one batch is counted as created', async () => {
+  const r = await runEdit(async () => ({ applied: 2, ops: { place: 2 }, created: { '1/a': 5 }, updated: 1, createdNew: 1 }), null, { ops: setOps(2) });
+  assert.equal(r.createdCount, 1);
+  assert.equal(r.createdNew, undefined);
 });

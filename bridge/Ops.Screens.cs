@@ -205,7 +205,7 @@ public sealed partial class Ops
             var v = param != null ? DescendOne(item, param) ?? throw new McpError($"В '{item.FullName}' нет '{param}'.") : item;
             if (IsVariableHolder(v)) return v;
         }
-        var parameter = param != null ? ParameterItem(item, param) : item;
+        var parameter = param != null ? ParameterItem(true, item, param) : item;
         var incoming = ConnectionIds(parameter).Select(ById).Where(c => c.FollowLink("Scheme.OutLink", true).Contains(parameter)).ToList();
         if (incoming.Count == 1) return incoming[0];
         if (incoming.Count == 0) throw new McpError($"У '{parameter.FullName}' нет входящей привязки. Сначала bind.");
@@ -260,7 +260,7 @@ public sealed partial class Ops
             var reuse = placeName != null && UpsertMode(a) != null ? SchemeOf(w).OrderedChilds.FirstOrDefault(c => c.DisplayName == placeName) : null;
             var el = reuse ?? SchemeOf(w).ManagementService.InsertByCondition(lib)
                 ?? throw new McpError($"'{lib.FullName}' нельзя вставить в '{w.FullName}'.");
-            if (placeName != null) el.DisplayName = placeName;
+            if (placeName != null && el != reuse) el.DisplayName = Unique(el.Parent, placeName, el);
             double Pick(string k, double def) => pl.ValueKind == JsonValueKind.Object && Has(pl, k, out var v) && v.TryGetDouble(out var d) ? d : def;
             var set = new Dictionary<string, object?>
             {
