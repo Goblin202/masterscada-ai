@@ -242,6 +242,13 @@ public sealed partial class Ops
             ?? throw new McpError($"У окна '{w.FullName}' нет узла «Медиа».");
         var res = media.OrderedChilds.FirstOrDefault(c => c.DisplayName == name);
         bool created = res == null;
+        // upsert "skip": a picture that is already there stays as it is, and so does the resource it shows.
+        if (res != null && UpsertMode(a) == "skip" && Has(a, "place", out var old) && old.ValueKind == JsonValueKind.Object && Str(old, "name") is { } oldName
+            && SchemeOf(w).OrderedChilds.FirstOrDefault(c => c.DisplayName == oldName) is { } there)
+        {
+            id = there.Id;
+            return new { resource = new { id = res.Id, name, type = ext, w = width, h = height, bytes = 0, created = false }, element = new { id = there.Id, name = there.DisplayName, path = there.FullName, kept = true } };
+        }
         res ??= media.ManagementService.InsertChild(ResolveItemType("View.Resource.Image"), name);
         SetNamed(res, "Resource", bytes);
         SetNamed(res, "Resource.ResourceType", ext);

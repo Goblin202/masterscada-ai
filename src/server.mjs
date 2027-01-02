@@ -30,7 +30,7 @@ const instructions = `MasterSCADA 4D: правка открытого в ред�
 Изменения не пишутся на диск до editor_save; editor_undo отменяет пакет целиком.
 Экономия контекста (каждый ответ остаётся в контексте до конца сессии): запрашивайте минимум — root/query/filter, небольшой limit, props=false, links=false; не читайте окно целиком ради одного элемента (editor_get по id); объединяйте правки в один editor_edit; в editor_script возвращайте только нужные поля/счётчики, не дампы. Ответы длиннее лимита обрезаются. Типы в ответах — без префикса «MasterSCADA.». Не делайте скриншоты редактора — состояние окна даёт editor_window.`;
 
-const SERVER_VERSION = '3.9.0';
+const SERVER_VERSION = '3.9.1';
 const server = new McpServer({ name: 'masterscada-4d', version: SERVER_VERSION }, { instructions });
 
 function tool(name, description, inputSchema, fn, { readOnly = true, destructive = false } = {}) {

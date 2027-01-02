@@ -127,6 +127,10 @@ public sealed partial class Ops
         ["close"] = ("CloseWindowAction", null),
     };
 
+    // An action's parameter is tied to its target directly or, as the editor does it, through a View.Connection in the window's «Связи».
+    static bool Reaches(ItemInstance parameter, ItemInstance target) => parameter.LinksExceptOwn.Select(l => l.GetOtherItem(parameter)).Any(o =>
+        o == target || o?.ItemType.TypeName == "MasterSCADA.View.Connection" && o.LinksExceptOwn.Any(l => l.GetOtherItem(o) == target));
+
     object EventAction(JsonElement a, List<long> refs, out long id)
     {
         var element = Item(a, "id", refs);
@@ -156,7 +160,7 @@ public sealed partial class Ops
                 "у стандартных элементов есть Click, DoubleClick, MouseDown, MouseUp. Обход: прозрачный «Текст» поверх с действием.");
         // The same action already on this event (a regenerated window): reuse it instead of adding a second one.
         var same = Subtree(eventNode).Skip(1).FirstOrDefault(x => x.ItemType == actionType && (target == null ||
-            Subtree(x).Any(k => string.Equals(k.DisplayName, param, StringComparison.OrdinalIgnoreCase) && k.LinksExceptOwn.Any(l => l.GetOtherItem(k) == target))));
+            Subtree(x).Any(k => string.Equals(k.DisplayName, param, StringComparison.OrdinalIgnoreCase) && Reaches(k, target))));
         var action = same ?? service.GetMethod("AddEventAction", AnyMember)!.Invoke(null, new object?[] { actionType, eventNode, target, param ?? "" }) as ItemInstance
             ?? throw new McpError($"Редактор не создал действие {typeName}.");
         id = action.Id;

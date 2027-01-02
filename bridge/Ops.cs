@@ -921,6 +921,12 @@ public sealed partial class Ops
             var op = opNames[k];
             var e = JsonSerializer.SerializeToElement(results[k], EditorAddin.Json);
             if (op is "create" or "place" or "copy" or "instance" or "tab") Collect(e);
+            if (op == "image" && e.TryGetProperty("element", out var pic) && pic.ValueKind == JsonValueKind.Object)
+            {
+                Collect(pic);
+                if (pic.TryGetProperty("updated", out _)) updated++;
+                if (pic.TryGetProperty("kept", out _)) kept++;
+            }
             if (op == "bind" && e.ValueKind == JsonValueKind.Object && e.TryGetProperty("conv", out _)) bindConverters++;
             if (op == "link" && e.ValueKind == JsonValueKind.Object && e.TryGetProperty("conv", out var lcv) && lcv.ValueKind == JsonValueKind.String) linkConverters++;
             if (e.ValueKind == JsonValueKind.Object)

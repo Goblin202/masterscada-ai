@@ -283,6 +283,7 @@ public sealed partial class Ops
                 using var key = JsonDocument.Parse(JsonSerializer.Serialize(p.Name));
                 remap.Add((Item(key.RootElement, refs), Item(p.Value, refs)));
             }
+        remap = remap.OrderByDescending(x => x.from.FullName.Length).ToList();   // the more specific branch wins
         if (!drop && remap.Count == 0) return null;
         var seen = new HashSet<(string, long, long)>();
         var todo = new List<(LinkRef old, LinkRef? neu)>();
